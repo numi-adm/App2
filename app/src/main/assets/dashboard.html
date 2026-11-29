@@ -108,13 +108,15 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       <input id="botMode" type="hidden" value="text">
       <span class="note" style="margin:0;white-space:nowrap;color:#8ecbff">🔤 โหมดข้อความ — อ่านข้อความในหน้าเว็บ (DOM / shadow / iframe)</span>
     </div>
-    <!-- เก็บ id ไว้ให้ botCfg/โหลดตั้งค่าเก่าไม่พัง แต่เลิกใช้การสแกนภาพ/สีแล้ว -->
-    <div style="display:none">
-      <input id="botThr" type="number" value="0.80">
-      <input id="botRelThr" type="number" value="0.92">
-      <input id="botColor" type="color" value="#ffffff">
-      <input id="botTol" type="number" value="25">
-      <input id="botArea" type="number" value="30">
+    <!-- ตรวจรูปกลับมา: ใช้ "ต้นแบบปล่อย" ยืนยันตอนข้อความหาย (สี/gd press threshold ยังซ่อนไว้) -->
+    <div class="bot-grid" style="width:100%">
+      <span class="note" style="margin:0;white-space:nowrap;color:#8ecbff">🖼 ตรวจรูป: ข้อความหาย → รอภาพตรง "ต้นแบบปล่อย" ก่อนปล่อยนิ้ว</span>
+      <span class="note" style="margin:0;white-space:nowrap">ปล่อย≥</span>
+      <input id="botRelThr" type="number" step="0.01" min="0.50" max="0.999" value="0.92" title="คะแนนความเหมือนต้นแบบปล่อยขั้นต่ำ (ยิ่งสูงยิ่งเข้มงวด)" style="max-width:80px">
+      <input id="botThr" type="hidden" value="0.80">
+      <input id="botColor" type="hidden" value="#ffffff">
+      <input id="botTol" type="hidden" value="25">
+      <input id="botArea" type="hidden" value="30">
     </div>
     <div class="bot-grid" style="width:100%">
       <input id="botText" placeholder="ข้อความที่ต้องการ (เช่น Charge)" style="flex:2;min-width:180px" title="ตรวจจากข้อความในหน้าเว็บ (DOM) — ใช้โหมด 🔤 ข้อความ">
@@ -125,7 +127,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       </select>
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botTextCase"> ตัวพิมพ์ใหญ่-เล็ก</label>
       <input id="botGoneDelay" type="number" value="800" min="0" max="10000" title="ข้อความหายแล้วรออีกกี่ ms ก่อนปล่อยนิ้ว/ปิดบอท (กันกระพริบ)" style="max-width:85px">
-      <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัดที่จับไว้ / ข้อความหายต่อเนื่องตาม ms ที่ตั้ง → ปล่อยนิ้ว+ปิดบอท (ต้องมีพิกัดกดก่อน)</span>
+      <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัดที่จับไว้ / ข้อความหายต่อเนื่องตาม ms ที่ตั้ง → ถ้ามี "ต้นแบบปล่อย" จะรอภาพตรงก่อนปล่อย (ต้องมีพิกัดกดก่อน)</span>
     </div>
     <div class="bot-grid">
       <input id="botRoi" placeholder="ROI x1,y1,x2,y2 (เว้นว่าง = ทั้งจอ)" style="display:none">
@@ -151,7 +153,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botWatchdog" checked title="ตอนบอทปิด: อ่านข้อความในหน้าเว็บซ้ำ ๆ แล้วเปิดบอทเองเมื่อเจอ"> 👁 ดูข้อความตอนปิด</label>
       <input id="botWatchSec" type="number" value="2" min="1" max="60" title="ตรวจทุกกี่วินาทีตอนบอทปิด" style="max-width:65px">
     </div>
-    <div class="bot-grid" style="display:none">
+    <div class="bot-grid" style="width:100%">
       <button onclick="botCaptureUI()">📸 แคปจอ</button>
       <button class="ghost" onclick="botCropMode=!botCropMode;toast(botCropMode?'แตะ/ลากบนภาพเพื่อเลือกกรอบ':'ปิดโหมดตัดภาพ')">✂️ ตัดภาพ</button>
       <button onclick="botAddTpl(false)">＋ ต้นแบบกด</button>
@@ -191,7 +193,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       </div>
     </div>
     <pre id="botLogView" class="note mono" style="display:none;width:100%;max-height:180px;overflow:auto;background:#111;padding:8px;border-radius:8px;color:#aaa"></pre>
-    <span class="note" style="max-width:100%;color:#8ecbff">โหมดข้อความเท่านั้น: ใส่คำที่ต้องการในช่อง 🔤 → จับพิกัดกดบนแถบ browser (📍 จับพิกัด(WebV)) → START · เจอข้อความในหน้าเว็บจะกดตามพิกัดที่จับไว้ · ข้อความหายจะปล่อยนิ้วและปิดบอททันที · ไม่สแกนต้นแบบ/สีอีกต่อไป</span>
+    <span class="note" style="max-width:100%;color:#8ecbff">โหมดข้อความ + ยืนยันภาพ: ใส่คำที่ต้องการในช่อง 🔤 → จับพิกัดกดบนแถบ browser (📍 จับพิกัด(WebV)) → START · เจอข้อความจะกดตามพิกัด · ข้อความหายต่อเนื่องตามดีเล → ถ้ามี "ต้นแบบปล่อย" (📸 แคปจอ → ✂️ ตัดภาพ → ＋ ต้นแบบปล่อย) จะรอจนภาพตรงคะแนนที่ตั้งถึงปล่อยนิ้ว+ปิดบอท</span>
   </div>
 </details>
 

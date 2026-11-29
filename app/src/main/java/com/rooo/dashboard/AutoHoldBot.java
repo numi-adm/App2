@@ -102,6 +102,7 @@ final class AutoHoldBot {
     private String lastTextMatchInfo = "";     // วิธีเทียบข้อความที่ใช้ตอนนี้ (contains/exact/regex)
     private boolean lastTextFound = false;     // เจอข้อความแล้วหรือเปล่า (ใช้แยก log "เจอแต่ไม่มีพิกัด")
     private long textGoneSince = -1L;          // เวลาที่ข้อความหายต่อเนื่อง (ใช้หน่วงก่อนปล่อยนิ้ว)
+    private long lastImageDiagEmit = 0L;       // กันสแปม log "ตรวจรูปปล่อย"
     private int lastBestTplW = 0, lastBestTplH = 0;   // ขนาดต้นแบบที่ให้คะแนนดีที่สุด
     private long lastDiagEmit = 0L;
     private int frames = 0;
@@ -935,6 +936,7 @@ final class AutoHoldBot {
 
                 String reason = "stop";
                 textGoneSince = -1L;   // ทุกครั้งที่กดใหม่ → เริ่มนับความหายของข้อความใหม่
+                lastImageDiagEmit = 0L;
                 long t0 = System.currentTimeMillis();
                 int miss = 0, confirm = 0;
                 frames++;
@@ -954,10 +956,31 @@ final class AutoHoldBot {
                             if (textGoneSince < 0L) textGoneSince = now;
                             long waited = now - textGoneSince;
                             if (waited >= goneDelay) {
-                                emit("🔤 ข้อความหายต่อเนื่อง " + waited + " ms — ปล่อยนิ้วและปิดบอท",
-                                        "#e67e22", true);
-                                reason = "charged";
-                                break;
+                                /* ข้อความหายแล้ว → ถ้ามีต้นแบบปล่อยให้เช็กภาพด้วย (เพราะบางปุ่มเป็นรูป ไม่ใช่ DOM) */
+                                boolean imageOk = true;
+                                if (!releaseTemplates.isEmpty()) {
+                                    Frame check = capture();
+                                    double score = check == null ? 0.0 : releaseScore(check);
+                                    double rthr = optDouble(cfg, "releaseThreshold", 0.92);
+                                    imageOk = score >= rthr;
+                                    long di = System.currentTimeMillis();
+                                    if (di - lastImageDiagEmit > 1000) {
+                                        String sc = String.format(java.util.Locale.US, "%.2f", score);
+                                        String rt = String.format(java.util.Locale.US, "%.2f", rthr);
+                                        emit("🖼 ตรวจรูปปล่อย: " + sc + " / " + rt
+                                                + (check == null ? " (จับภาพ WebView ไม่ได้)" : "")
+                                                + (imageOk ? " ✅ ตรงแล้ว" : " — ยังไม่ตรง ค้างนิ้วต่อ"),
+                                                imageOk ? "#2ecc71" : "#e67e22", false);
+                                        lastImageDiagEmit = di;
+                                    }
+                                }
+                                if (imageOk) {
+                                    emit("🔤 ข้อความหายต่อเนื่อง " + waited + " ms — ปล่อยนิ้วและปิดบอท",
+                                            "#e67e22", true);
+                                    reason = "charged";
+                                    break;
+                                }
+                                continue;
                             }
                             emit("⏳ ข้อความหายชั่วคราว — รออีก " + (goneDelay - waited)
                                     + " ms ก่อนปล่อย (กันกระพริบ)", "#e67e22", false);
