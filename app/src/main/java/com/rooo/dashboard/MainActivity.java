@@ -1414,40 +1414,62 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** แตะบรรทัดบอทบนแถบ browser เพื่อเปิด/หยุดบอท (ใช้ค่าที่บันทึกไว้จากหน้า dashboard) */
+    private interface ConfigConsumer {
+        void accept(JSONObject cfg);
+    }
+
+    /** ใช้ค่าล่าสุดจากหน้า dashboard แทน config เก่าใน storage (กันข้อความ/พิกัดไม่ตรงกัน) */
+    private void withUiBotConfig(ConfigConsumer consumer) {
+        try {
+            dashWebView.evaluateJavascript(
+                    "(function(){try{return (typeof botCfg==='function')?botCfg():{};}catch(e){return {};}})()",
+                    value -> {
+                        JSONObject cfg = null;
+                        try {
+                            cfg = new JSONObject(value);
+                        } catch (Exception ignored) {
+                        }
+                        if (cfg == null || cfg.length() == 0) cfg = botStorage.loadConfig();
+                        consumer.accept(cfg);
+                    });
+        } catch (Exception e) {
+            consumer.accept(botStorage.loadConfig());
+        }
+    }
+
+    /** แตะบรรทัดบอทบนแถบ browser เพื่อเปิด/หยุดบอท (ใช้ค่าล่าสุดจากหน้า dashboard) */
     private void toggleBotFromBar() {
         if (autoHoldBot == null) return;
         if (autoHoldBot.isRunning()) {
             autoHoldBot.stop();
-            autoHoldBot.startWatchdog(botStorage.loadConfig());
+            withUiBotConfig(cfg -> autoHoldBot.startWatchdog(cfg));
             return;
         }
-        JSONObject cfg = botStorage.loadConfig();
-        try {
-            cfg.put("controlMode", "webview");
-        } catch (Exception ignored) {
-        }
-        autoHoldBot.setControlMode("webview");
-        /* start() มีการแคปทดสอบ (รอ UI thread) — ห้ามเรียกบน UI thread ตรง ๆ ไม่งั้นจอค้าง */
-        new Thread(() -> autoHoldBot.start(cfg), "bot-start").start();
+        withUiBotConfig(cfg -> {
+            try {
+                cfg.put("controlMode", "webview");
+            } catch (Exception ignored) {
+            }
+            autoHoldBot.setControlMode("webview");
+            new Thread(() -> autoHoldBot.start(cfg), "bot-start").start();
+        });
     }
 
-    /** เปิดเซสชันใหม่แล้วให้บอทเริ่มเอง (ใช้ค่าที่บันทึกไว้จากหน้า dashboard) */
+    /** เปิดเซสชันใหม่แล้วให้บอทเริ่มเอง (ใช้ค่าล่าสุดจากหน้า dashboard) */
     private void startBotFromSession() {
         if (autoHoldBot == null || autoHoldBot.isRunning()) return;
         if (autoCheckMode) return;   // โหมดเช็กสถานะ/ดึง cookie ไม่ใช่เซสชันเกม
-        JSONObject cfg = botStorage.loadConfig();
-        /* เผื่อบอทปิดอยู่ — watchdog จะดึงภาพตรวจทุก 2 วิ แล้วเปิดเมื่อเจอต้นแบบ */
-        autoHoldBot.startWatchdog(cfg);
-        if (!cfg.optBoolean("autoStartOnSession", true)) return;
-        try {
-            cfg.put("controlMode", "webview");
-        } catch (Exception ignored) {
-        }
-        autoHoldBot.setControlMode("webview");
-        autoHoldBot.note("🚀 เปิดเซสชันใหม่ — เริ่มบอทอัตโนมัติ", "#27ae60");
-        /* start() แคปภาพทดสอบ (รอ UI thread) → ต้องรันบนเธรดอื่น */
-        new Thread(() -> autoHoldBot.start(cfg), "bot-autostart").start();
+        withUiBotConfig(cfg -> {
+            autoHoldBot.startWatchdog(cfg);
+            if (!cfg.optBoolean("autoStartOnSession", true)) return;
+            try {
+                cfg.put("controlMode", "webview");
+            } catch (Exception ignored) {
+            }
+            autoHoldBot.setControlMode("webview");
+            autoHoldBot.note("🚀 เปิดเซสชันใหม่ — เริ่มบอทอัตโนมัติ", "#27ae60");
+            new Thread(() -> autoHoldBot.start(cfg), "bot-autostart").start();
+        });
     }
 
     private boolean botRunningInWebView() {
@@ -1457,41 +1479,43 @@ public class MainActivity extends Activity {
 
     /** บันทึกพิกัดที่ผู้ใช้แตะบนหน้าเกม แล้วเปิดโหมด "กดตามพิกัด" ทันที */
     private void addTapPointFromBar(int x, int y) {
-        try {
-            JSONObject cfg = botStorage.loadConfig();
-            JSONArray arr = cfg.optJSONArray("tapPoints");
-            if (arr == null) arr = new JSONArray();
-            JSONArray p = new JSONArray();
-            p.put(x);
-            p.put(y);
-            arr.put(p);
-            cfg.put("tapPoints", arr);
-            cfg.put("tapMode", "coords");
-            botStorage.saveConfig(cfg);
-            autoHoldBot.reloadPoints(cfg);
-            autoHoldBot.note("📍 บันทึกพิกัดกด (" + x + ", " + y + ") — รวม " + arr.length() + " จุด", "#27ae60");
-            syncBotPointsToDashboard();
-        } catch (Exception e) {
-            if (autoHoldBot != null) {
-                autoHoldBot.note("❌ บันทึกพิกัดไม่ได้: " + e.getMessage(), "#c0392b");
+        withUiBotConfig(cfg -> {
+            try {
+                JSONArray arr = cfg.optJSONArray("tapPoints");
+                if (arr == null) arr = new JSONArray();
+                JSONArray p = new JSONArray();
+                p.put(x);
+                p.put(y);
+                arr.put(p);
+                cfg.put("tapPoints", arr);
+                cfg.put("tapMode", "coords");
+                botStorage.saveConfig(cfg);
+                autoHoldBot.reloadPoints(cfg);
+                autoHoldBot.note("📍 บันทึกพิกัดกด (" + x + ", " + y + ") — รวม " + arr.length() + " จุด", "#27ae60");
+                syncBotPointsToDashboard();
+            } catch (Exception e) {
+                if (autoHoldBot != null) {
+                    autoHoldBot.note("❌ บันทึกพิกัดไม่ได้: " + e.getMessage(), "#c0392b");
+                }
             }
-        }
+        });
     }
 
     private void clearTapPointsFromBar() {
-        try {
-            JSONObject cfg = botStorage.loadConfig();
-            cfg.put("tapPoints", new JSONArray());
-            cfg.put("tapMode", "template");
-            botStorage.saveConfig(cfg);
-            autoHoldBot.reloadPoints(cfg);
-            autoHoldBot.note("🗑 ล้างพิกัดกดแล้ว — กลับไปกดกลางต้นแบบ", "#e67e22");
-            syncBotPointsToDashboard();
-        } catch (Exception e) {
-            if (autoHoldBot != null) {
-                autoHoldBot.note("❌ ล้างพิกัดไม่ได้: " + e.getMessage(), "#c0392b");
+        withUiBotConfig(cfg -> {
+            try {
+                cfg.put("tapPoints", new JSONArray());
+                cfg.put("tapMode", "coords");
+                botStorage.saveConfig(cfg);
+                autoHoldBot.reloadPoints(cfg);
+                autoHoldBot.note("🗑 ล้างพิกัดกดแล้ว — ต้องจับพิกัดใหม่ก่อนบอทจะกด", "#e67e22");
+                syncBotPointsToDashboard();
+            } catch (Exception e) {
+                if (autoHoldBot != null) {
+                    autoHoldBot.note("❌ ล้างพิกัดไม่ได้: " + e.getMessage(), "#c0392b");
+                }
             }
-        }
+        });
     }
 
     /** ปุ่ม 📋 คัดลอกบนแถบ browser — ดึงข้อความจาก WebView แล้วใส่คลิปบอร์ด */

@@ -99,6 +99,7 @@ final class AutoHoldBot {
     private long lastTextWarn = 0L;
     private String lastTextSample = "";   // ตัวอย่างข้อความที่อ่านได้ล่าสุด (ไว้ดีบัก)
     private String lastTextProviderDiag = "";  // diag จาก TextProvider (rs/body/shadow/iframe/url)
+    private String lastTextMatchInfo = "";     // วิธีเทียบข้อความที่ใช้ตอนนี้ (contains/exact/regex)
     private int lastBestTplW = 0, lastBestTplH = 0;   // ขนาดต้นแบบที่ให้คะแนนดีที่สุด
     private long lastDiagEmit = 0L;
     private int frames = 0;
@@ -642,14 +643,15 @@ final class AutoHoldBot {
             }
             return false;
         }
-        String needle = optString(cfg, "textNeedle", "");
-        if (needle.trim().isEmpty()) return false;
+        String needle = optString(cfg, "textNeedle", "").trim();
+        if (needle.isEmpty()) return false;
         String text = textProvider.visibleText();
         try { lastTextProviderDiag = textProvider.diag(); } catch (Exception ignored) {}
         if (text == null) return false;
         lastTextSample = text;
         boolean cs = cfg.optBoolean("textCaseSensitive", false);
         String match = optString(cfg, "textMatch", "contains");
+        lastTextMatchInfo = "[" + match + (cs ? ",case" : ",no-case") + "]";
         try {
             if ("regex".equals(match)) {
                 int flags = cs ? 0 : (Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
@@ -864,7 +866,8 @@ final class AutoHoldBot {
                             String dg = lastTextProviderDiag == null ? "" : lastTextProviderDiag;
                             if (dg.length() > 220) dg = dg.substring(0, 220) + "…";
                             emit("🔤 ยังไม่เจอ '" + optString(cfg, "textNeedle", "")
-                                    + "' — ที่อ่านได้: " + (textSampleShort().isEmpty() ? "(ว่าง)" : textSampleShort())
+                                    + "'" + lastTextMatchInfo
+                                    + " — ที่อ่านได้: " + (textSampleShort().isEmpty() ? "(ว่าง)" : textSampleShort())
                                     + (dg.isEmpty() ? "" : " | " + dg), "#3498db", true);
                             lastDiagEmit = now;
                         }
