@@ -83,7 +83,7 @@ final class AutoHoldBot {
     private int tapCursor = 0;
     private int holdMs = 1200;
     private boolean stopAfterCharge = true;   // ชาร์จเต็มแล้วปิดบอททันที (เปิดเซสชันใหม่จะเริ่มใหม่)
-    /* Watchdog: ตอนบอทปิดอยู่ให้ดึงภาพตรวจทุก ๆ 2 วิ ถ้าเจอต้นแบบอีกครั้งให้เปิดบอทเอง */
+    /* Watchdog: ตอนบอทปิดอยู่ให้อ่านข้อความทุก ๆ 2 วิ ถ้าเจอข้อความอีกครั้งให้เปิดบอทเอง */
     private boolean watchdogEnabled = true;
     private int watchdogSec = 2;
     private final AtomicBoolean watchdogOn = new AtomicBoolean(false);
@@ -250,7 +250,7 @@ final class AutoHoldBot {
 
     boolean isConnected() {
         if ("webview".equals(controlMode)) {
-            return captureProvider != null && touchProvider != null;
+            return touchProvider != null && textProvider != null;
         }
         return adb != null && adb.isConnected();
     }
@@ -262,6 +262,8 @@ final class AutoHoldBot {
         if (running.get()) return;
         stopWatchdog();   // เปิดบอทแล้วไม่ต้องให้ watchdog แย่งดึงภาพ
         cfg = config != null ? config : new JSONObject();
+        /* บังคับโหมดข้อความเสมอ — กัน config เก่า (template/color) ทำให้โชว์ log สแกนภาพ */
+        try { cfg.put("mode", "text"); } catch (Exception ignored) {}
         String mode = optString(cfg, "controlMode", controlMode);
         setControlMode(mode);
         reloadPoints(cfg);
@@ -270,20 +272,12 @@ final class AutoHoldBot {
         scanTicks = 0;
 
         if ("webview".equals(controlMode)) {
-            if (captureProvider == null || touchProvider == null) {
+            if (touchProvider == null || textProvider == null) {
                 emit("❌ โหมด WebView ยังไม่พร้อม — เปิดแผง browser/game ในแอปก่อน", "#c0392b", true);
                 return;
             }
-            emit("🌐 ใช้โหมด WebView (กดในหน้าเว็บ — ไม่ต้อง ADB)", "#3498db", true);
-            Frame test = capture();
-            if (test == null) {
-                String why = captureProvider.lastError();
-                emit("⚠️ ยังจับภาพ WebView ไม่ได้"
-                        + (why == null || why.isEmpty() ? "" : " (" + why + ")")
-                        + " — เปิดแผง browser/game ให้มองเห็นก่อนครับ", "#e67e22", true);
-            } else {
-                emit("📷 WebView พร้อมสแกน " + test.w + "x" + test.h, "#27ae60", true);
-            }
+            /* ไม่ต้องจับภาพ/สแกนต้นแบบแล้ว — ใช้ข้อความในหน้าเว็บอย่างเดียว */
+            emit("🌐 ใช้โหมด WebView (อ่านข้อความในหน้าเว็บ)", "#3498db", true);
         } else {
             String h = optString(cfg, "host", host);
             int p = optInt(cfg, "port", port);
@@ -312,10 +306,11 @@ final class AutoHoldBot {
     }
 
     // ------------------------------------------------------------------
-    // Watchdog: ตอนปิดอยู่ให้คอยดึงภาพตรวจหาต้นแบบ แล้วเปิดบอทเองเมื่อเจอ
+    // Watchdog: ตอนปิดอยู่ให้คอยอ่านข้อความในหน้าเว็บ แล้วเปิดบอทเองเมื่อเจอ
     // ------------------------------------------------------------------
     void startWatchdog(JSONObject config) {
         watchdogCfg = config != null ? config : (cfg != null ? cfg : new JSONObject());
+        try { watchdogCfg.put("mode", "text"); } catch (Exception ignored) {}
         watchdogEnabled = watchdogCfg.optBoolean("watchdogEnabled", true);
         watchdogSec = clamp(watchdogCfg.optInt("watchdogSec", 2), 1, 60);
         if (!watchdogEnabled || running.get() || watchdogOn.get()) return;
@@ -370,6 +365,7 @@ final class AutoHoldBot {
             j.put("target", "webview".equals(controlMode) ? "webview" : host + ":" + port);
             j.put("sdk", sdk);
             j.put("mode", holdMode);
+            j.put("detectMode", "text");
             j.put("frames", frames);
             j.put("captures", captures);
             j.put("presses", presses);
@@ -629,7 +625,7 @@ final class AutoHoldBot {
     }
 
     private boolean textMode() {
-        return "text".equals(optString(cfg, "mode", "template"));
+        return true;   // โหมดข้อความเท่านั้น — ไม่สแกนต้นแบบ/สีอีกต่อไป
     }
 
     /** อ่านข้อความในหน้าเว็บ แล้วเทียบกับคำที่ตั้งไว้ */

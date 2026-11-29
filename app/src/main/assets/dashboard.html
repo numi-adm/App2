@@ -104,18 +104,17 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botAuto"> auto-connect</label>
       <span id="botStat" class="note" style="width:100%">กำลังเชื่อมต่อ ADB อัตโนมัติ...</span>
     </div>
-    <div class="bot-grid">
-      <select id="botMode" style="max-width:130px">
-        <option value="template">🖼 Template</option>
-        <option value="color">🎨 จับสี</option>
-        <option value="text">🔤 ข้อความ</option>
-      </select>
-      <input id="botThr" type="number" step="0.01" min="0.5" max="0.99" value="0.80" title="ความเหมือนขั้นต่ำ (กด)">
-      <span class="note" style="margin:0;white-space:nowrap">ปล่อย≥</span>
-      <input id="botRelThr" type="number" step="0.01" min="0.50" max="0.999" value="0.92" title="ความเหมือนต้นแบบปล่อย — พอภาพชาร์จเต็มเหมือนเกินค่านี้ถึงจะปล่อย (ยิ่งสูงยิ่งเข้มงวด)">
-      <input id="botColor" type="color" value="#ffffff" title="สีเป้าหมาย (โหมดจับสี)">
-      <input id="botTol" type="number" value="25" title="ความคลาดเคลื่อนของสี" style="max-width:70px">
-      <input id="botArea" type="number" value="30" title="พื้นที่สีขั้นต่ำ (px)" style="max-width:80px">
+    <div class="bot-grid" style="width:100%">
+      <input id="botMode" type="hidden" value="text">
+      <span class="note" style="margin:0;white-space:nowrap;color:#8ecbff">🔤 โหมดข้อความ — อ่านข้อความในหน้าเว็บ (DOM / shadow / iframe)</span>
+    </div>
+    <!-- เก็บ id ไว้ให้ botCfg/โหลดตั้งค่าเก่าไม่พัง แต่เลิกใช้การสแกนภาพ/สีแล้ว -->
+    <div style="display:none">
+      <input id="botThr" type="number" value="0.80">
+      <input id="botRelThr" type="number" value="0.92">
+      <input id="botColor" type="color" value="#ffffff">
+      <input id="botTol" type="number" value="25">
+      <input id="botArea" type="number" value="30">
     </div>
     <div class="bot-grid" style="width:100%">
       <input id="botText" placeholder="ข้อความที่ต้องการ (เช่น Charge)" style="flex:2;min-width:180px" title="ตรวจจากข้อความในหน้าเว็บ (DOM) — ใช้โหมด 🔤 ข้อความ">
@@ -128,31 +127,30 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัดที่จับไว้ / ข้อความหาย → ปิดบอท (ต้องมีพิกัดกดก่อน)</span>
     </div>
     <div class="bot-grid">
-      <input id="botRoi" placeholder="ROI x1,y1,x2,y2 (เว้นว่าง = ทั้งจอ)" style="flex:2;min-width:180px">
-      <input id="botHuman" type="number" value="70" title="ความเนียน 0–100" style="max-width:75px">
+      <input id="botRoi" placeholder="ROI x1,y1,x2,y2 (เว้นว่าง = ทั้งจอ)" style="display:none">
+      <input id="botHuman" type="number" value="70" title="ความเนียน 0–100" style="display:none">
       <input id="botMaxHold" type="number" value="60" title="กดค้างนานสุด (วินาที)" style="max-width:75px">
     </div>
     <div class="bot-grid" style="width:100%">
       <select id="botTapMode" style="max-width:190px" onchange="botTapModeChange()">
-        <option value="template">🎯 กดกลางต้นแบบ</option>
-        <option value="coords">📍 กดตามพิกัด</option>
+        <option value="coords">📍 กดตามพิกัด (ข้อความ)</option>
       </select>
       <input id="botTapX" type="number" placeholder="x" style="max-width:75px">
       <input id="botTapY" type="number" placeholder="y" style="max-width:75px">
       <button class="ghost" onclick="botAddPointUI()">＋ เพิ่มพิกัด</button>
       <button class="ghost" onclick="botClearPointsUI()">🗑 ล้างพิกัด</button>
       <input id="botHoldMs" type="number" value="1200" title="กดค้างกี่ ms (ตอนไม่มีต้นแบบปล่อย)" style="max-width:95px">
-      <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botMulti" checked title="ลองหลายสเกลเมื่อต้นแบบคนละขนาดกับภาพ"> multi-scale</label>
+      <label class="note" style="display:none"><input type="checkbox" id="botMulti" checked></label>
       <span id="botPointsNote" class="note" style="width:100%;color:#8ecbff"></span>
       <div id="botPointsList" class="note mono" style="width:100%;color:#bbb"></div>
     </div>
     <div class="bot-grid" style="width:100%">
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botAutoStart" checked title="เปิดเซสชันในแอปแล้วให้บอทเริ่มเองทันที"> 🚀 เปิดบอทตอนเปิดเซสชัน</label>
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botStopCharged" checked title="พอชาร์จเต็ม/ปล่อยนิ้วแล้วปิดบอททันที (เปิดเซสชันใหม่จะเริ่มให้เอง)"> ✅ ปิดบอทตอนชาร์จเต็ม</label>
-      <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botWatchdog" checked title="ตอนบอทปิด: ดึงภาพตรวจหาต้นแบบซ้ำ ๆ แล้วเปิดบอทเองเมื่อเจอ"> 👁 ดูภาพตอนปิด</label>
+      <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botWatchdog" checked title="ตอนบอทปิด: อ่านข้อความในหน้าเว็บซ้ำ ๆ แล้วเปิดบอทเองเมื่อเจอ"> 👁 ดูข้อความตอนปิด</label>
       <input id="botWatchSec" type="number" value="2" min="1" max="60" title="ตรวจทุกกี่วินาทีตอนบอทปิด" style="max-width:65px">
     </div>
-    <div class="bot-grid">
+    <div class="bot-grid" style="display:none">
       <button onclick="botCaptureUI()">📸 แคปจอ</button>
       <button class="ghost" onclick="botCropMode=!botCropMode;toast(botCropMode?'แตะ/ลากบนภาพเพื่อเลือกกรอบ':'ปิดโหมดตัดภาพ')">✂️ ตัดภาพ</button>
       <button onclick="botAddTpl(false)">＋ ต้นแบบกด</button>
@@ -191,7 +189,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       </div>
     </div>
     <pre id="botLogView" class="note mono" style="display:none;width:100%;max-height:180px;overflow:auto;background:#111;padding:8px;border-radius:8px;color:#aaa"></pre>
-    <span class="note" style="max-width:100%">ต่อตรงพอร์ต ADB ของ MuMu (จอ 1 = 16384, จอ 2 = 16416, จอ 3 = 16448 — ถ้ารันแอปใน MuMu ให้ใส่ IP LAN ของเครื่อง PC เช่น 192.168.1.120) → แคปจอ → ตัดภาพปุ่มที่ต้องกด (ลากกรอบแดง) → START · ระบบกดค้างแบบ native (~20ms) + สแกนใน ROI ทุก 80–200ms → พอภาพชาร์จเต็มชัดจะปล่อยนิ้วทันที · ภาพปล่อยต้องตัดตอนชาร์จ 100% เท่านั้น</span>
+    <span class="note" style="max-width:100%;color:#8ecbff">โหมดข้อความเท่านั้น: ใส่คำที่ต้องการในช่อง 🔤 → จับพิกัดกดบนแถบ browser (📍 จับพิกัด(WebV)) → START · เจอข้อความในหน้าเว็บจะกดตามพิกัดที่จับไว้ · ข้อความหายจะปล่อยนิ้วและปิดบอททันที · ไม่สแกนต้นแบบ/สีอีกต่อไป</span>
   </div>
 </details>
 
@@ -639,7 +637,7 @@ function botCfg() {
     port: Math.round(num('botPort', 16384)),
     controlMode: ($('botControl') && $('botControl').value) || 'webview',
     autoConnect: !$('botAuto') || $('botAuto').checked,
-    mode: $('botMode').value,
+    mode: 'text',
     textNeedle: (($('botText') && $('botText').value) || '').trim(),
     textMatch: ($('botTextMatch') && $('botTextMatch').value) || 'contains',
     textCaseSensitive: !$('botTextCase') || $('botTextCase').checked,
@@ -655,7 +653,7 @@ function botCfg() {
     reactMin: 120, reactMax: 350,
     slowChance: 0.15, confirmN: 2,
     interval: 300, releaseThreshold: num('botRelThr', 0.92),
-    tapMode: ($('botTapMode') && $('botTapMode').value) || 'template',
+    tapMode: 'coords',
     tapPoints: botPoints.map(p => [Math.round(p[0]), Math.round(p[1])]),
     holdMs: Math.round(num('botHoldMs', 1200)),
     multiScale: !$('botMulti') || $('botMulti').checked,
@@ -725,7 +723,7 @@ async function botDelPointUI(i) {
 
 async function botClearPointsUI() {
   botPoints = [];
-  if ($('botTapMode')) $('botTapMode').value = 'template';
+  if ($('botTapMode')) $('botTapMode').value = 'coords';
   botTapModeChange();
   renderBotPoints();
   await api('/api/bot_save_config', {config: botCfg()});
@@ -868,8 +866,10 @@ async function botStatusRefresh() {
       + ' (' + (s.bestTpl || '-') + ')'
       + ' · ปล่อย≥' + (s.releaseThreshold != null ? Number(s.releaseThreshold).toFixed(2) : '-')
       + ' · 👁' + (s.watchdog ? (s.watchdogSec || 2) + 's' : '-')
-      + (s.mode === 'text' ? ' · 🔤' + (s.textNeedle || '-')
-         + (s.textDiag ? ' · 🔍' + String(s.textDiag).replace(/\s+/g, ' ').slice(0, 90) : '') : '')
+      + (s.detectMode === 'text' || s.mode === 'text'
+         ? ' · 🔤' + (s.textNeedle || '-')
+           + (s.textDiag ? ' · 🔍' + String(s.textDiag).replace(/\s+/g, ' ').slice(0, 90) : '')
+         : '')
       + ' · ต้นแบบ ' + (s.templates || 0) + '/' + (s.releaseTemplates || 0);
     const pill = $('botRunPill');
     if (pill) {
@@ -982,7 +982,7 @@ async function botLoadCfgUI() {
   const j = await api('/api/bot_load_config', {});
   const c = j.config || {};
   const set = (id, v) => { if (v !== undefined && v !== null && $(id)) $(id).value = v; };
-  set('botHost', c.host); set('botPort', c.port); set('botMode', c.mode);
+  set('botHost', c.host); set('botPort', c.port); set('botMode', 'text');
   set('botText', c.textNeedle); set('botTextMatch', c.textMatch || 'contains');
   if ($('botTextCase')) $('botTextCase').checked = !!c.textCaseSensitive;
   set('botControl', c.controlMode || 'webview');
@@ -995,7 +995,7 @@ async function botLoadCfgUI() {
   if (typeof c.humanize === 'number') set('botHuman', Math.round(c.humanize * 100));
   set('botMaxHold', c.maxHold);
   botPoints = normBotPoints(c.tapPoints);
-  set('botTapMode', c.tapMode || 'template');
+  set('botTapMode', 'coords');
   set('botHoldMs', c.holdMs || 1200);
   if ($('botMulti')) $('botMulti').checked = c.multiScale !== false;
   if ($('botAutoStart')) $('botAutoStart').checked = c.autoStartOnSession !== false;
