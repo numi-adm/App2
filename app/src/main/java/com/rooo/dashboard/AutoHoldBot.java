@@ -49,6 +49,8 @@ final class AutoHoldBot {
     /** อ่านข้อความที่แสดงอยู่ในหน้าเว็บ (เรียกจาก worker thread — ต้องจัดการ UI thread เอง) */
     interface TextProvider {
         String visibleText();
+        /** เหตุผลที่อ่านได้ว่าง/อ่านจากหน้าไหน — โชว์ใน log เพื่อดีบัก */
+        default String diag() { return ""; }
     }
 
     private static final String TAG = "AutoHoldBot";
@@ -96,6 +98,7 @@ final class AutoHoldBot {
     private long scanTicks = 0;           // นับรอบสแกน เพื่อสลับระหว่างสแกนสเกลเดียว/สแกนเต็ม
     private long lastTextWarn = 0L;
     private String lastTextSample = "";   // ตัวอย่างข้อความที่อ่านได้ล่าสุด (ไว้ดีบัก)
+    private String lastTextProviderDiag = "";  // diag จาก TextProvider (rs/body/shadow/iframe/url)
     private int lastBestTplW = 0, lastBestTplH = 0;   // ขนาดต้นแบบที่ให้คะแนนดีที่สุด
     private long lastDiagEmit = 0L;
     private int frames = 0;
@@ -386,6 +389,7 @@ final class AutoHoldBot {
             j.put("watchdogSec", watchdogSec);
             j.put("textNeedle", optString(cfg, "textNeedle", ""));
             j.put("textSample", textSampleShort());
+            j.put("textProviderDiag", lastTextProviderDiag);
             j.put("last", lastText);
         } catch (Exception ignored) {
         }
@@ -641,6 +645,7 @@ final class AutoHoldBot {
         String needle = optString(cfg, "textNeedle", "");
         if (needle.trim().isEmpty()) return false;
         String text = textProvider.visibleText();
+        try { lastTextProviderDiag = textProvider.diag(); } catch (Exception ignored) {}
         if (text == null) return false;
         lastTextSample = text;
         boolean cs = cfg.optBoolean("textCaseSensitive", false);
@@ -856,9 +861,11 @@ final class AutoHoldBot {
                     long now = System.currentTimeMillis();
                     if (txt) {
                         if (now - lastDiagEmit > 2000) {
+                            String dg = lastTextProviderDiag == null ? "" : lastTextProviderDiag;
+                            if (dg.length() > 220) dg = dg.substring(0, 220) + "…";
                             emit("🔤 ยังไม่เจอ '" + optString(cfg, "textNeedle", "")
-                                    + "' — ที่อ่านได้: " + (textSampleShort().isEmpty() ? "(ว่าง)" : textSampleShort()),
-                                    "#3498db", true);
+                                    + "' — ที่อ่านได้: " + (textSampleShort().isEmpty() ? "(ว่าง)" : textSampleShort())
+                                    + (dg.isEmpty() ? "" : " | " + dg), "#3498db", true);
                             lastDiagEmit = now;
                         }
                     } else if (!"color".equals(optString(cfg, "mode", "template")) && now - lastDiagEmit > 2000) {

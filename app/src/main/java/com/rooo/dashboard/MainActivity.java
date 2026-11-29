@@ -159,7 +159,14 @@ public class MainActivity extends Activity {
     };
 
     /** อ่านข้อความที่แสดงอยู่ในหน้าเว็บ (DOM) — ใช้กับโหมดบอท "ข้อความ" */
-    private final AutoHoldBot.TextProvider webTextProvider = () -> readWebViewText();
+    private final AutoHoldBot.TextProvider webTextProvider = new AutoHoldBot.TextProvider() {
+        @Override public String visibleText() { return readWebViewText(); }
+        @Override public String diag() {
+            String d = lastTextDiag == null ? "" : lastTextDiag;
+            String u = lastTextUrl == null ? "" : lastTextUrl;
+            return d + (u.isEmpty() ? "" : " | url=" + u);
+        }
+    };
 
     /* ต้อง hook attachShadow ก่อนหน้าเว็บสร้าง modal — ไม่เช่นนั้น shadow แบบ closed จะเก็บคืนไม่ได้ */
     private void injectShadowHook(WebView w) {
@@ -243,7 +250,7 @@ public class MainActivity extends Activity {
             }
         });
         try {
-            if (!latch.await(900, TimeUnit.MILLISECONDS)) {
+            if (!latch.await(1500, TimeUnit.MILLISECONDS)) {
                 lastTextDiag = "หมดเวลาอ่านข้อความจาก WebView";
                 return "";
             }
