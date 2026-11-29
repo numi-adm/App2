@@ -101,6 +101,7 @@ final class AutoHoldBot {
     private String lastTextProviderDiag = "";  // diag จาก TextProvider (rs/body/shadow/iframe/url)
     private String lastTextMatchInfo = "";     // วิธีเทียบข้อความที่ใช้ตอนนี้ (contains/exact/regex)
     private boolean lastTextFound = false;     // เจอข้อความแล้วหรือเปล่า (ใช้แยก log "เจอแต่ไม่มีพิกัด")
+    private long textGoneSince = -1L;          // เวลาที่ข้อความหายต่อเนื่อง (ใช้หน่วงก่อนปล่อยนิ้ว)
     private int lastBestTplW = 0, lastBestTplH = 0;   // ขนาดต้นแบบที่ให้คะแนนดีที่สุด
     private long lastDiagEmit = 0L;
     private int frames = 0;
@@ -392,6 +393,7 @@ final class AutoHoldBot {
             j.put("watchdog", watchdogOn.get());
             j.put("watchdogSec", watchdogSec);
             j.put("textNeedle", optString(cfg, "textNeedle", ""));
+            j.put("textGoneDelayMs", optInt(cfg, "textGoneDelayMs", 800));
             j.put("textSample", textSampleShort());
             j.put("textProviderDiag", lastTextProviderDiag);
             j.put("last", lastText);
@@ -932,6 +934,7 @@ final class AutoHoldBot {
                         + " · " + holdMode + " — กำลังค้างนิ้ว...", "#2ecc71", true);
 
                 String reason = "stop";
+                textGoneSince = -1L;   // ทุกครั้งที่กดใหม่ → เริ่มนับความหายของข้อความใหม่
                 long t0 = System.currentTimeMillis();
                 int miss = 0, confirm = 0;
                 frames++;
@@ -944,12 +947,23 @@ final class AutoHoldBot {
                         break;
                     }
                     if (txt) {
-                        /* โหมดข้อความ: ค้างนิ้วไปจนกว่าข้อความจะหายจากหน้าเว็บ */
+                        /* โหมดข้อความ: ค้างนิ้วไปจนกว่าข้อความจะหาย "ต่อเนื่อง" ตาม ms ที่ตั้ง */
+                        long goneDelay = clamp(optInt(cfg, "textGoneDelayMs", 800), 0, 10000);
                         if (!textFound()) {
-                            emit("🔤 ข้อความหายไป — ปล่อยนิ้วและปิดบอท", "#e67e22", true);
-                            reason = "charged";
-                            break;
+                            long now = System.currentTimeMillis();
+                            if (textGoneSince < 0L) textGoneSince = now;
+                            long waited = now - textGoneSince;
+                            if (waited >= goneDelay) {
+                                emit("🔤 ข้อความหายต่อเนื่อง " + waited + " ms — ปล่อยนิ้วและปิดบอท",
+                                        "#e67e22", true);
+                                reason = "charged";
+                                break;
+                            }
+                            emit("⏳ ข้อความหายชั่วคราว — รออีก " + (goneDelay - waited)
+                                    + " ms ก่อนปล่อย (กันกระพริบ)", "#e67e22", false);
+                            continue;
                         }
+                        textGoneSince = -1L;   // ข้อความกลับมา → รีเซ็ตตัวนับ
                         emit("🔋 ค้างนิ้ว " + String.format(java.util.Locale.US, "%.1f", elapsed)
                                 + " วิ — รอข้อความ '" + optString(cfg, "textNeedle", "") + "' หายไป",
                                 "#2ecc71", false);

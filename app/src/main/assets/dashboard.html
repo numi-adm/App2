@@ -124,7 +124,8 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
         <option value="regex">Regex</option>
       </select>
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botTextCase"> ตัวพิมพ์ใหญ่-เล็ก</label>
-      <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัดที่จับไว้ / ข้อความหาย → ปิดบอท (ต้องมีพิกัดกดก่อน)</span>
+      <input id="botGoneDelay" type="number" value="800" min="0" max="10000" title="ข้อความหายแล้วรออีกกี่ ms ก่อนปล่อยนิ้ว/ปิดบอท (กันกระพริบ)" style="max-width:85px">
+      <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัดที่จับไว้ / ข้อความหายต่อเนื่องตาม ms ที่ตั้ง → ปล่อยนิ้ว+ปิดบอท (ต้องมีพิกัดกดก่อน)</span>
     </div>
     <div class="bot-grid">
       <input id="botRoi" placeholder="ROI x1,y1,x2,y2 (เว้นว่าง = ทั้งจอ)" style="display:none">
@@ -642,6 +643,7 @@ function botCfg() {
     textNeedle: (($('botText') && $('botText').value) || '').trim(),
     textMatch: ($('botTextMatch') && $('botTextMatch').value) || 'contains',
     textCaseSensitive: !$('botTextCase') || $('botTextCase').checked,
+    textGoneDelayMs: Math.round(num('botGoneDelay', 800)),
     tmThreshold: num('botThr', 0.8),
     colorHex: $('botColor').value || '#ffffff',
     colorTol: Math.round(num('botTol', 25)),
@@ -986,6 +988,7 @@ async function botLoadCfgUI() {
   set('botHost', c.host); set('botPort', c.port); set('botMode', 'text');
   set('botText', c.textNeedle); set('botTextMatch', c.textMatch || 'contains');
   if ($('botTextCase')) $('botTextCase').checked = !!c.textCaseSensitive;
+  set('botGoneDelay', c.textGoneDelayMs != null ? c.textGoneDelayMs : 800);
   set('botControl', c.controlMode || 'webview');
   if ($('botAuto')) $('botAuto').checked = c.autoConnect !== false;
   botOnModeChange(false);
