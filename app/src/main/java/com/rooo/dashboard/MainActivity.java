@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
     private TextView browserTitle;
     private TextView browserStatusBadge;
     private TextView botBadge;   // แสดง log บอทบนแถบ browser (ไม่รบกวนการจับภาพ WebView)
+    private final java.util.ArrayDeque<String> badgeLogLines = new java.util.ArrayDeque<>(); // log หลายบรรทัดบนแถบ
     private boolean tapPointArmed = false;   // กำลังรอผู้ใช้แตะจอเพื่อจับพิกัดกด
 
     private ValueCallback<Uri[]> fileUploadCallback;
@@ -409,6 +410,10 @@ public class MainActivity extends Activity {
         btnCopyText.setOnClickListener(v -> copyExtractedTextFromBar());
         topBar.addView(btnCopyText);
 
+        Button btnLogCopy = makeBarButton("📜 Log", "#2c6e8f");
+        btnLogCopy.setOnClickListener(v -> copyBotLogFromBar());
+        topBar.addView(btnLogCopy);
+
         Button btnCloseNext = makeBarButton("ปิด / ถัดไป ⏭", "#a02828");
         btnCloseNext.setOnClickListener(v -> closeAndOpenNextAccount());
         topBar.addView(btnCloseNext);
@@ -421,12 +426,23 @@ public class MainActivity extends Activity {
         botBadge = new TextView(this);
         botBadge.setTextColor(Color.parseColor("#8ecbff"));
         botBadge.setTextSize(10.5f);
-        botBadge.setSingleLine(true);
-        botBadge.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        botBadge.setText("🤖 บอท: ปิดอยู่ — แตะบรรทัดนี้เพื่อเริ่ม/หยุด");
+        /* เดิม setSingleLine + ellipsize ทำให้ log ที่เหลือกลายเป็น "..." อ่านเหตุผลไม่ได้
+         * เปลี่ยนเป็นหลายบรรทัด + เลื่อนอ่านได้ (กด📜 Log เพื่อคัดลอก log เต็ม) */
+        botBadge.setSingleLine(false);
+        botBadge.setEllipsize(null);
+        botBadge.setMaxLines(5);
+        botBadge.setMaxHeight(dp(96));
+        botBadge.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
+        botBadge.setVerticalScrollBarEnabled(true);
+        botBadge.setScrollbarFadingEnabled(false);
+        botBadge.setText("🤖 บอท: ปิดอยู่ — แตะบรรทัดนี้เพื่อเริ่ม/หยุด (กดค้าง = คัดลอก log)");
         botBadge.setBackgroundColor(Color.parseColor("#202a33"));
         botBadge.setPadding(dp(8), dp(5), dp(8), dp(5));
         botBadge.setOnClickListener(v -> toggleBotFromBar());
+        botBadge.setOnLongClickListener(v -> {
+            copyBotLogFromBar();   // กดค้างที่แถวบอท = คัดลอก log เต็ม
+            return true;
+        });
         browserContainer.addView(botBadge, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1550,6 +1566,32 @@ public class MainActivity extends Activity {
         }, "bot-copy-text").start();
     }
 
+    /** กด 📜 Log / กดค้างแถวบอท — คัดลอก log ทั้งหมดใส่คลิปบอร์ด (ใช้ส่งดีบักได้เลย) */
+    private void copyBotLogFromBar() {
+        new Thread(() -> {
+            String log = "";
+            try {
+                if (autoHoldBot != null) log = autoHoldBot.logTail();
+            } catch (Exception ignored) {
+            }
+            final String text = log == null ? "" : log;
+            runOnUiThread(() -> {
+                try {
+                    ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cb == null) {
+                        Toast.makeText(this, "ใช้คลิปบอร์ดไม่ได้", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    cb.setPrimaryClip(ClipData.newPlainText("rooo-bot-log", text));
+                    Toast.makeText(this, text.isEmpty() ? "ยังไม่มี log"
+                            : "คัดลอก log " + text.length() + " ตัวอักษรแล้ว", Toast.LENGTH_SHORT).show();
+                } catch (Exception e) {
+                    Toast.makeText(this, "คัดลอก log ไม่ได้: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "bot-copy-log").start();
+    }
+
     private void syncBotPointsToDashboard() {
         if (autoHoldBot == null) return;
         runOnUiThread(() -> dashWebView.evaluateJavascript(
@@ -1719,11 +1761,31 @@ public class MainActivity extends Activity {
                 j.put("color", color == null ? "#3498db" : color);
                 j.put("force", force);
                 if (botBadge != null) {
-                    botBadge.setText("🤖 " + (text == null ? "" : text));
+                    String line = text == null ? "" : text;
+                    if (!line.isEmpty()) {
+                        badgeLogLines.addLast(line);
+                        while (badgeLogLines.size() > 4) badgeLogLines.removeFirst();
+                        StringBuilder sb = new StringBuilder("🤖 ");
+                        boolean first = true;
+                        for (String s : badgeLogLines) {
+                            if (!first) sb.append('\n');
+                            sb.append(s);
+                            first = false;
+                        }
+                        botBadge.setText(sb.toString());
+                    }
                     try {
                         botBadge.setTextColor(Color.parseColor(color));
                     } catch (Exception ignored) {
                     }
+                    botBadge.post(() -> {
+                        try {
+                            if (botBadge.getLayout() != null) {
+                                botBadge.scrollTo(0, botBadge.getLayout().getHeight());
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    });
                 }
                 dashWebView.evaluateJavascript(
                         "if(window.onBotUpdate) window.onBotUpdate(" + j.toString() + ");", null);

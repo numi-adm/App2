@@ -100,6 +100,7 @@ final class AutoHoldBot {
     private String lastTextSample = "";   // ตัวอย่างข้อความที่อ่านได้ล่าสุด (ไว้ดีบัก)
     private String lastTextProviderDiag = "";  // diag จาก TextProvider (rs/body/shadow/iframe/url)
     private String lastTextMatchInfo = "";     // วิธีเทียบข้อความที่ใช้ตอนนี้ (contains/exact/regex)
+    private boolean lastTextFound = false;     // เจอข้อความแล้วหรือเปล่า (ใช้แยก log "เจอแต่ไม่มีพิกัด")
     private int lastBestTplW = 0, lastBestTplH = 0;   // ขนาดต้นแบบที่ให้คะแนนดีที่สุด
     private long lastDiagEmit = 0L;
     private int frames = 0;
@@ -294,7 +295,9 @@ final class AutoHoldBot {
         frames = 0;
         captures = 0;
         presses = 0;
-        emit("▶ เริ่มสแกนหาเป้าหมาย...", "#3498db", true);
+        emit("▶ เริ่มบอท — หา '" + optString(cfg, "textNeedle", "") + "' ["
+                + optString(cfg, "textMatch", "contains") + "] · พิกัดกด "
+                + tapPoints.size() + " จุด", "#3498db", true);
         worker = new Thread(this::loop, "auto-hold-worker");
         worker.setDaemon(true);
         worker.start();
@@ -633,8 +636,14 @@ final class AutoHoldBot {
         return true;   // โหมดข้อความเท่านั้น — ไม่สแกนต้นแบบ/สีอีกต่อไป
     }
 
-    /** อ่านข้อความในหน้าเว็บ แล้วเทียบกับคำที่ตั้งไว้ */
+    /** อ่านข้อความในหน้าเว็บ แล้วเทียบกับคำที่ตั้งไว้ (จำผลไว้โชว์ใน log ด้วย) */
     private boolean textFound() {
+        boolean found = textFoundRaw();
+        lastTextFound = found;
+        return found;
+    }
+
+    private boolean textFoundRaw() {
         if (textProvider == null) {
             long now = System.currentTimeMillis();
             if (now - lastTextWarn > 5000) {
@@ -865,10 +874,14 @@ final class AutoHoldBot {
                         if (now - lastDiagEmit > 2000) {
                             String dg = lastTextProviderDiag == null ? "" : lastTextProviderDiag;
                             if (dg.length() > 220) dg = dg.substring(0, 220) + "…";
-                            emit("🔤 ยังไม่เจอ '" + optString(cfg, "textNeedle", "")
-                                    + "'" + lastTextMatchInfo
-                                    + " — ที่อ่านได้: " + (textSampleShort().isEmpty() ? "(ว่าง)" : textSampleShort())
-                                    + (dg.isEmpty() ? "" : " | " + dg), "#3498db", true);
+                            String head = lastTextFound
+                                ? "⚠️ เจอข้อความ '" + optString(cfg, "textNeedle", "")
+                                  + "' แล้ว แต่ยังกดไม่ได้ — ต้องจับพิกัดกดก่อน (📍 จับพิกัด(WebV) บนแถบ browser) · พิกัดตอนนี้ "
+                                  + tapPoints.size() + " จุด"
+                                : "🔤 ยังไม่เจอ '" + optString(cfg, "textNeedle", "")
+                                  + "'" + lastTextMatchInfo
+                                  + " — ที่อ่านได้: " + (textSampleShort().isEmpty() ? "(ว่าง)" : textSampleShort());
+                            emit(head + (dg.isEmpty() ? "" : " | " + dg), "#3498db", true);
                             lastDiagEmit = now;
                         }
                     } else if (!"color".equals(optString(cfg, "mode", "template")) && now - lastDiagEmit > 2000) {
@@ -914,9 +927,9 @@ final class AutoHoldBot {
                     sleep(800);
                     continue;
                 }
-                emit("🎯 กดที่ (" + x + ", " + y + ") "
-                        + (useCoords ? "[พิกัดที่กำหนด]" : "[กลางต้นแบบ]")
-                        + " โหมด: " + holdMode + " — กำลังชาร์จ...", "#2ecc71", false);
+                emit("✅ เจอ '" + optString(cfg, "textNeedle", "") + "' → 🎯 กดที่ (" + x + ", " + y + ")"
+                        + (useCoords ? " [พิกัด #" + tapCursor + "]" : " [กลางต้นแบบ]")
+                        + " · " + holdMode + " — กำลังค้างนิ้ว...", "#2ecc71", true);
 
                 String reason = "stop";
                 long t0 = System.currentTimeMillis();
