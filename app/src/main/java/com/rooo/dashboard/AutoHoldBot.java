@@ -948,47 +948,49 @@ final class AutoHoldBot {
                         reason = "timeout";
                         break;
                     }
+                    if (txt && !releaseTemplates.isEmpty()) {
+                        /* มีต้นแบบปล่อย → ใช้ภาพอย่างเดียวตอนปล่อย (ไม่สนข้อความหาย/ดีเล) */
+                        Frame check = capture();
+                        double score = check == null ? 0.0 : releaseScore(check);
+                        double rthr = optDouble(cfg, "releaseThreshold", 0.92);
+                        String sc = String.format(java.util.Locale.US, "%.2f", score);
+                        String rt = String.format(java.util.Locale.US, "%.2f", rthr);
+                        if (score >= rthr) {
+                            emit("🖼 ตรวจรูปปล่อย: " + sc + " / " + rt
+                                    + " ✅ — ปล่อยนิ้วและปิดบอท", "#27ae60", true);
+                            reason = "charged";
+                            break;
+                        }
+                        long di = System.currentTimeMillis();
+                        if (di - lastImageDiagEmit > 1000) {
+                            emit("🖼 ตรวจรูปปล่อย: " + sc + " / " + rt
+                                    + (check == null ? " (จับภาพ WebView ไม่ได้)" : " — ยังไม่ตรง ค้างนิ้วต่อ"),
+                                    "#e67e22", false);
+                            lastImageDiagEmit = di;
+                        }
+                        continue;
+                    }
                     if (txt) {
-                        /* โหมดข้อความ: ค้างนิ้วไปจนกว่าข้อความจะหาย "ต่อเนื่อง" ตาม ms ที่ตั้ง */
+                        /* ไม่มีต้นแบบปล่อย → ค่อยใช้ข้อความหายต่อเนื่องตาม ms ที่ตั้ง */
                         long goneDelay = clamp(optInt(cfg, "textGoneDelayMs", 800), 0, 10000);
                         if (!textFound()) {
                             long now = System.currentTimeMillis();
                             if (textGoneSince < 0L) textGoneSince = now;
                             long waited = now - textGoneSince;
                             if (waited >= goneDelay) {
-                                /* ข้อความหายแล้ว → ถ้ามีต้นแบบปล่อยให้เช็กภาพด้วย (เพราะบางปุ่มเป็นรูป ไม่ใช่ DOM) */
-                                boolean imageOk = true;
-                                if (!releaseTemplates.isEmpty()) {
-                                    Frame check = capture();
-                                    double score = check == null ? 0.0 : releaseScore(check);
-                                    double rthr = optDouble(cfg, "releaseThreshold", 0.92);
-                                    imageOk = score >= rthr;
-                                    long di = System.currentTimeMillis();
-                                    if (di - lastImageDiagEmit > 1000) {
-                                        String sc = String.format(java.util.Locale.US, "%.2f", score);
-                                        String rt = String.format(java.util.Locale.US, "%.2f", rthr);
-                                        emit("🖼 ตรวจรูปปล่อย: " + sc + " / " + rt
-                                                + (check == null ? " (จับภาพ WebView ไม่ได้)" : "")
-                                                + (imageOk ? " ✅ ตรงแล้ว" : " — ยังไม่ตรง ค้างนิ้วต่อ"),
-                                                imageOk ? "#2ecc71" : "#e67e22", false);
-                                        lastImageDiagEmit = di;
-                                    }
-                                }
-                                if (imageOk) {
-                                    emit("🔤 ข้อความหายต่อเนื่อง " + waited + " ms — ปล่อยนิ้วและปิดบอท",
-                                            "#e67e22", true);
-                                    reason = "charged";
-                                    break;
-                                }
-                                continue;
+                                emit("🔤 ข้อความหายต่อเนื่อง " + waited + " ms — ปล่อยนิ้วและปิดบอท",
+                                        "#e67e22", true);
+                                reason = "charged";
+                                break;
                             }
                             emit("⏳ ข้อความหายชั่วคราว — รออีก " + (goneDelay - waited)
                                     + " ms ก่อนปล่อย (กันกระพริบ)", "#e67e22", false);
                             continue;
                         }
                         textGoneSince = -1L;   // ข้อความกลับมา → รีเซ็ตตัวนับ
+                        String need = optString(cfg, "textNeedle", "").trim();
                         emit("🔋 ค้างนิ้ว " + String.format(java.util.Locale.US, "%.1f", elapsed)
-                                + " วิ — รอข้อความ '" + optString(cfg, "textNeedle", "") + "' หายไป",
+                                + " วิ — รอ" + (need.isEmpty() ? "ข้อความหาย" : "ข้อความ '" + need + "' หายไป"),
                                 "#2ecc71", false);
                         continue;
                     }

@@ -126,8 +126,8 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
         <option value="regex">Regex</option>
       </select>
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botTextCase"> ตัวพิมพ์ใหญ่-เล็ก</label>
-      <input id="botGoneDelay" type="number" value="800" min="0" max="10000" title="ข้อความหายแล้วรออีกกี่ ms ก่อนปล่อยนิ้ว/ปิดบอท (กันกระพริบ)" style="max-width:85px">
-      <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัดที่จับไว้ / ข้อความหายต่อเนื่องตาม ms ที่ตั้ง → ถ้ามี "ต้นแบบปล่อย" จะรอภาพตรงก่อนปล่อย (ต้องมีพิกัดกดก่อน)</span>
+      <input id="botGoneDelay" type="number" value="800" min="0" max="10000" title="ใช้เฉพาะตอนไม่มีต้นแบบปล่อย: ข้อความหายแล้วรออีกกี่ ms ก่อนปล่อย" style="max-width:85px">
+      <span class="note" style="width:100%;color:#8ecbff">โหมดข้อความ: เจอข้อความ → กดตามพิกัด / ถ้ามี "ต้นแบบปล่อย" → ใช้ภาพอย่างเดียวตอนปล่อย (ไม่รอข้อความหาย/ดีเล) · ดีเลใช้เฉพาะตอนไม่มีต้นแบบ</span>
     </div>
     <div class="bot-grid">
       <input id="botRoi" placeholder="ROI x1,y1,x2,y2 (เว้นว่าง = ทั้งจอ)" style="display:none">
@@ -193,7 +193,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       </div>
     </div>
     <pre id="botLogView" class="note mono" style="display:none;width:100%;max-height:180px;overflow:auto;background:#111;padding:8px;border-radius:8px;color:#aaa"></pre>
-    <span class="note" style="max-width:100%;color:#8ecbff">โหมดข้อความ + ยืนยันภาพ: ใส่คำที่ต้องการในช่อง 🔤 → จับพิกัดกดบนแถบ browser (📍 จับพิกัด(WebV)) → START · เจอข้อความจะกดตามพิกัด · ข้อความหายต่อเนื่องตามดีเล → ถ้ามี "ต้นแบบปล่อย" (📸 แคปจอ → ✂️ ตัดภาพ → ＋ ต้นแบบปล่อย) จะรอจนภาพตรงคะแนนที่ตั้งถึงปล่อยนิ้ว+ปิดบอท</span>
+    <span class="note" style="max-width:100%;color:#8ecbff">โหมดข้อความ + ตรวจรูป: ใส่คำที่ต้องการในช่อง 🔤 → จับพิกัดกดบนแถบ browser (📍 จับพิกัด(WebV)) → START · เจอข้อความจะกดตามพิกัด · พอมี "ต้นแบบปล่อย" (📸 แคปจอ → ✂️ ตัดภาพ → ＋ ต้นแบบปล่อย) บอทจะเช็กภาพอย่างเดียวจนคะแนน ≥ ปล่อย≥ ถึงปล่อยนิ้ว+ปิดบอท (ไม่ต้องรอข้อความหาย/ดีเล)</span>
   </div>
 </details>
 
