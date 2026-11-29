@@ -41,9 +41,12 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -110,6 +113,7 @@ public class MainActivity extends Activity {
     private TextView browserStatusBadge;
     private TextView botBadge;   // แสดง log บอทบนแถบ browser (ไม่รบกวนการจับภาพ WebView)
     private final java.util.ArrayDeque<String> badgeLogLines = new java.util.ArrayDeque<>(); // log หลายบรรทัดบนแถบ
+    private static final String CRASH_FILE = "last_crash.txt";   // เก็บ stack trace ตอนแอป crash
     private boolean tapPointArmed = false;   // กำลังรอผู้ใช้แตะจอเพื่อจับพิกัดกด
 
     private ValueCallback<Uri[]> fileUploadCallback;
@@ -280,6 +284,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashLogger();   // กันเคสแอปปิดแล้วไม่รู้สาเหตุ — เก็บ stack trace ไว้ใน last_crash.txt
 
         File dbFile = new File(getFilesDir(), "accounts.json");
         if (!dbFile.exists()) {
@@ -298,6 +303,10 @@ public class MainActivity extends Activity {
             autoHoldBot.note("🧩 แอปเวอร์ชัน " + pi.versionName
                     + " (build " + pi.versionCode + ")", "#8ecbff");
         } catch (Exception ignored) {
+        }
+        if (!readCrashText().isEmpty()) {
+            autoHoldBot.note("⚠️ พบ crash ล่าสุด — กด 📜 Log บนแถบ browser เพื่อคัดลอก stack trace",
+                    "#c0392b");
         }
 
         FrameLayout root = new FrameLayout(this);
@@ -821,7 +830,13 @@ public class MainActivity extends Activity {
             /* เปิดเซสชันเสร็จ → ให้บอทเริ่มเอง (รอโหลดหน้า 1.5 วิก่อนแคปภาพ) */
             final int token = openToken;
             mainHandler.postDelayed(() -> {
-                if (browserOpen && token == openToken) startBotFromSession();
+                if (browserOpen && token == openToken) {
+                    try {
+                        startBotFromSession();
+                    } catch (Throwable t) {
+                        reportUiError("startBotFromSession", t);
+                    }
+                }
             }, 1500);
         };
 
@@ -1446,10 +1461,18 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {
                         }
                         if (cfg == null || cfg.length() == 0) cfg = botStorage.loadConfig();
-                        consumer.accept(cfg);
+                        try {
+                            consumer.accept(cfg);
+                        } catch (Throwable t) {
+                            reportUiError("botConfig", t);
+                        }
                     });
         } catch (Exception e) {
-            consumer.accept(botStorage.loadConfig());
+            try {
+                consumer.accept(botStorage.loadConfig());
+            } catch (Throwable t) {
+                reportUiError("botConfigFallback", t);
+            }
         }
     }
 
@@ -1566,6 +1589,75 @@ public class MainActivity extends Activity {
         }, "bot-copy-text").start();
     }
 
+    /** เก็บ stack trace ตอนแอป crash ไว้ในไฟล์ แล้วปล่อยให้ handler เดิมปิดแอปตามปกติ */
+    private void installCrashLogger() {
+        try {
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                try {
+                    StringWriter sw = new StringWriter();
+                    PrintWriter pw = new PrintWriter(sw);
+                    e.printStackTrace(pw);
+                    pw.flush();
+                    writeCrashText("💥 Crash " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                            .format(new Date()) + "\n" + sw);
+                } catch (Exception ignored) {
+                }
+                if (prev != null) prev.uncaughtException(t, e);
+                else android.os.Process.killProcess(android.os.Process.myPid());
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** ดัก error บน UI thread (เช่นตอนเปิดไอดี) — โชว์ใน log แทนการปิดแอป */
+    private void reportUiError(String where, Throwable t) {
+        try {
+            StringWriter sw = new StringWriter();
+            PrintWriter pw = new PrintWriter(sw);
+            t.printStackTrace(pw);
+            pw.flush();
+            writeCrashText("⚠️ Error [" + where + "] " + sw);
+        } catch (Exception ignored) {
+        }
+        String msg = "⚠️ ข้อผิดพลาด [" + where + "]: " + t;
+        if (autoHoldBot != null) autoHoldBot.note(msg + " — กด 📜 Log", "#c0392b");
+    }
+
+    /** รันงานบน UI thread แล้วดัก error ไม่ให้แอปปิด */
+    private void runQueue(String where, Runnable r) {
+        runOnUiThread(() -> {
+            try {
+                r.run();
+            } catch (Throwable t) {
+                reportUiError(where, t);
+            }
+        });
+    }
+
+    private void writeCrashText(String text) {
+        try (OutputStream os = new FileOutputStream(new File(getFilesDir(), CRASH_FILE), false)) {
+            os.write(text.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String readCrashText() {
+        try {
+            File f = new File(getFilesDir(), CRASH_FILE);
+            if (!f.exists()) return "";
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try (InputStream in = new FileInputStream(f)) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     /** กด 📜 Log / กดค้างแถวบอท — คัดลอก log ทั้งหมดใส่คลิปบอร์ด (ใช้ส่งดีบักได้เลย) */
     private void copyBotLogFromBar() {
         new Thread(() -> {
@@ -1574,7 +1666,9 @@ public class MainActivity extends Activity {
                 if (autoHoldBot != null) log = autoHoldBot.logTail();
             } catch (Exception ignored) {
             }
-            final String text = log == null ? "" : log;
+            String crash = readCrashText();
+            final String text = (log == null ? "" : log)
+                    + (crash.isEmpty() ? "" : "\n\n===== CRASH / ERROR =====\n" + crash);
             runOnUiThread(() -> {
                 try {
                     ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1891,7 +1985,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openAccountsQueue(String jsonIndices, boolean incognito) {
             int[] idxs = parseIntArray(jsonIndices);
-            runOnUiThread(() -> startAccountQueue(idxs, incognito, true, false, false));
+            runQueue("openAccountsQueue", () -> startAccountQueue(idxs, incognito, true, false, false));
         }
 
         @JavascriptInterface
@@ -1902,7 +1996,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void checkAccountsQueue(String jsonIndices) {
             int[] idxs = parseIntArray(jsonIndices);
-            runOnUiThread(() -> startAccountQueue(idxs, true, true, true, false));
+            runQueue("checkAccountsQueue", () -> startAccountQueue(idxs, true, true, true, false));
         }
 
         @JavascriptInterface
@@ -1913,13 +2007,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void checkCookies(String jsonIndices) {
             int[] idxs = parseIntArray(jsonIndices);
-            runOnUiThread(() -> startCookieCheck(idxs));
+            runQueue("checkCookies", () -> startCookieCheck(idxs));
         }
 
         @JavascriptInterface
         public void manualOpen(int idx, boolean incognito) {
             int[] idxs = idx >= 0 ? new int[]{idx} : null;
-            runOnUiThread(() -> startAccountQueue(idxs, incognito, false, false, false));
+            runQueue("manualOpen", () -> startAccountQueue(idxs, incognito, false, false, false));
         }
 
         @JavascriptInterface
@@ -1930,7 +2024,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void dumpCookiesQueue(String jsonIndices) {
             int[] idxs = parseIntArray(jsonIndices);
-            runOnUiThread(() -> startAccountQueue(idxs, true, true, false, true));
+            runQueue("dumpCookiesQueue", () -> startAccountQueue(idxs, true, true, false, true));
         }
 
         @JavascriptInterface
