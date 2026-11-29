@@ -471,11 +471,12 @@ async function checkCookie() {
 }
 
 async function verifySel() {
-  if (!i.length) return alert('เลือกไอดีก่อน (ช่องซ้ายสุด)');
-  const bad = i.filter(k => !rows[k] || !rows[k].username || !rows[k].password);
+  const sel = selIdx();
+  if (!sel.length) return alert('เลือกไอดีก่อน (ช่องซ้ายสุด)');
+  const bad = sel.filter(k => !rows[k] || !rows[k].username || !rows[k].password);
   if (bad.length) return alert('ไอดีที่เลือกบางแถวไม่มีรหัส — ตรวจรหัสไม่ได้ (แถว: ' + bad.map(k => k + 1).join(', ') + ')');
-  $('dlog').textContent = 'กำลังตรวจรหัส:ชื่อ ' + i.length + ' ไอดี (ล็อกอินด้วยรหัส ไม่ใช้ cookie)...';
-  await api('/api/check', {indices: i});
+  $('dlog').textContent = 'กำลังตรวจรหัส:ชื่อ ' + sel.length + ' ไอดี (ล็อกอินด้วยรหัส ไม่ใช้ cookie)...';
+  await api('/api/check', {indices: sel});
   load();
 }
 

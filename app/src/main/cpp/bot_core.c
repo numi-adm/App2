@@ -3,6 +3,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
+#include <limits.h>
+
+/* กัน w*h ล้นจน malloc ได้ buffer เล็กเกินแล้วเขียนทับ heap (SIGSEGV) */
+static int safe_pixel_count(int w, int h, size_t *out_n) {
+    if (w <= 0 || h <= 0) return 0;
+    uint64_t n = (uint64_t)(unsigned int)w * (unsigned int)h;
+    if (n == 0 || n > (uint64_t)INT_MAX) return 0;   /* loop/queue ใช้ int index */
+    *out_n = (size_t)n;
+    return 1;
+}
 
 /* RGBA -> luminance (เช่นเดียวกับ cv2.cvtColor(BGR2GRAY) แบบเร่ง) */
 static unsigned char lum_of(const unsigned char *px) {
@@ -10,8 +21,8 @@ static unsigned char lum_of(const unsigned char *px) {
 }
 
 static void to_gray(const unsigned char *rgba, int w, int h, unsigned char *g) {
-    const int n = w * h;
-    for (int i = 0; i < n; i++) g[i] = lum_of(rgba + (size_t)i * 4);
+    const size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++) g[i] = lum_of(rgba + i * 4);
 }
 
 /* เฉลี่ยบล็อก d x d -> ภาพย่อ (ใช้หาตำแหน่งคร่าว ๆ ก่อนละเอียด) */
@@ -51,9 +62,9 @@ static double ncc_scan(const unsigned char *g, int gw, int gh,
     if (y1 > gh - th) y1 = gh - th;
     if (x0 > x1 || y0 > y1) return 0.0;
 
-    const int tsize = tw * th;
+    const size_t tsize = (size_t)tw * (size_t)th;
     double tsum = 0.0, tsum2 = 0.0;
-    for (int i = 0; i < tsize; i++) {
+    for (size_t i = 0; i < tsize; i++) {
         double v = t[i];
         tsum += v;
         tsum2 += v * v;
@@ -103,8 +114,8 @@ double bot_match_template(const unsigned char *img, int w, int h,
     }
     if (step < 1) step = 1;
 
-    const size_t n = (size_t)w * h;
-    const size_t tn = (size_t)tw * th;
+    size_t n = 0, tn = 0;
+    if (!safe_pixel_count(w, h, &n) || !safe_pixel_count(tw, th, &tn)) return 0.0;
     unsigned char *g = (unsigned char *)malloc(n);
     unsigned char *gt = (unsigned char *)malloc(tn);
     if (!g || !gt) {
@@ -134,8 +145,9 @@ double bot_match_template(const unsigned char *img, int w, int h,
         /* สแกนเต็มความละเอียดตรง ๆ แม่นยำ 100% */
         score = ncc_scan(g, w, h, gt, tw, th, 0, w - tw, 0, h - th, &bx, &by);
     } else {
-        unsigned char *dg = (unsigned char *)malloc((size_t)dw * dh);
-        unsigned char *dt = (unsigned char *)malloc((size_t)dtw * dth);
+        size_t dn = 0, dtn = 0;
+        unsigned char *dg = safe_pixel_count(dw, dh, &dn) ? (unsigned char *)malloc(dn) : NULL;
+        unsigned char *dt = safe_pixel_count(dtw, dth, &dtn) ? (unsigned char *)malloc(dtn) : NULL;
         if (dg && dt) {
             downsample_gray(g, w, h, d, dg, dw, dh);
             downsample_gray(gt, tw, th, d, dt, dtw, dth);
@@ -179,7 +191,8 @@ int bot_find_color(const unsigned char *img, int w, int h,
     if (tol < 0) tol = 0;
     if (min_area < 1) min_area = 1;
 
-    const size_t n = (size_t)w * h;
+    size_t n = 0;
+    if (!safe_pixel_count(w, h, &n) || n > SIZE_MAX / sizeof(int)) return 0;
     unsigned char *seen = (unsigned char *)calloc(n, 1);
     int *queue = (int *)malloc(n * sizeof(int));
     if (!seen || !queue) {

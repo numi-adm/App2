@@ -3,9 +3,15 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <time.h>
 #include <ctype.h>
+#include <pthread.h>
+#ifndef _WIN32
+#include <unistd.h>   /* fsync/fileno */
+#endif
 
 #ifdef __ANDROID__
 #include <jni.h>
@@ -19,9 +25,32 @@ static char g_db_path[1024] = "accounts.json";
 static Account g_accounts[MAX_ACCOUNTS];
 static int g_account_count = 0;
 
+/* C global state ถูกเรียกพร้อมกันจาก JS/WebView, bot worker และ cookie pool
+ * → ต้องมี lock ครอบทุก core_* สาธารณะ (รวม read-only) */
+static pthread_mutex_t g_state_mutex;
+static pthread_once_t g_state_once = PTHREAD_ONCE_INIT;
+
+static void init_state_mutex(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_state_mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static void state_lock(void) {
+    pthread_once(&g_state_once, init_state_mutex);
+    pthread_mutex_lock(&g_state_mutex);
+}
+
+static void state_unlock(void) {
+    pthread_mutex_unlock(&g_state_mutex);
+}
+
 static void now_str(char *buf, size_t sz) {
     time_t t = time(NULL);
-    struct tm *tm_info = localtime(&t);
+    struct tm tm_buf;
+    struct tm *tm_info = localtime_r(&t, &tm_buf);   /* localtime() ใช้ static buffer ไม่ปลอดภัย */
     if (tm_info) {
         strftime(buf, sz, "%Y-%m-%d %H:%M:%S", tm_info);
     } else {
@@ -159,6 +188,47 @@ static void json_extract_field(const char *obj_start, const char *obj_end,
     }
 }
 
+/* Renames ชั่วคราว: ให้การเรียกซ้อนภายใน core_* ใช้ร่างที่ไม่ lock
+ * (wrapper สาธารณะด้านล่างเป็นคนถือ lock ครั้งเดียว) */
+#define core_init                 core_init_state
+#define core_load_db              core_load_db_state
+#define core_save_db              core_save_db_state
+#define core_get_accounts_json    core_get_accounts_json_state
+#define core_get_account          core_get_account_state
+#define core_get_count            core_get_count_state
+#define core_add_account          core_add_account_state
+#define core_import_text          core_import_text_state
+#define core_import_csv           core_import_csv_state
+#define core_export_csv           core_export_csv_state
+#define core_delete_indices       core_delete_indices_state
+#define core_store_cookie         core_store_cookie_state
+#define core_update_status        core_update_status_state
+#define core_set_username         core_set_username_state
+#define core_extract_roblosecurity core_extract_roblosecurity_state
+#define core_build_login_js       core_build_login_js_state
+#define core_classify_page        core_classify_page_state
+
+/* ประกาศล่วงหน้า: core_init_state เรียก core_load_db_state ก่อนนิยาม (C11 ห้าม implicit decl) */
+void core_init_state(const char *db_path);
+int core_load_db_state(void);
+int core_save_db_state(void);
+char *core_get_accounts_json_state(void);
+int core_get_account_state(int idx, Account *out_acc);
+int core_get_count_state(void);
+int core_add_account_state(const char *username, const char *password, const char *cookie);
+int core_import_text_state(const char *text);
+int core_import_csv_state(const char *csv_text);
+char *core_export_csv_state(const int *indices, int count);
+int core_delete_indices_state(const int *indices, int count);
+int core_store_cookie_state(int idx, const char *username, const char *cookie,
+                            const char *status, const char *note);
+int core_update_status_state(int idx, const char *status, const char *note);
+int core_set_username_state(int idx, const char *username);
+int core_extract_roblosecurity_state(const char *raw_cookies, char *out_cookie, size_t out_size);
+char *core_build_login_js_state(const char *username, const char *password);
+char *core_classify_page_state(int idx, const char *url, const char *page_text,
+                               int has_arkose, const char *raw_cookies);
+
 void core_init(const char *db_path) {
     if (db_path && db_path[0]) {
         safe_copy(g_db_path, sizeof(g_db_path), db_path);
@@ -269,10 +339,28 @@ int core_save_db(void) {
         fprintf(fp, "\n  }%s\n", (i + 1 < g_account_count) ? "," : "");
     }
     fputs("]\n", fp);
-    fclose(fp);
-
-    remove(g_db_path);
-    rename(tmp_path, g_db_path);
+    if (ferror(fp)) {
+        fclose(fp);
+        remove(tmp_path);
+        return -1;
+    }
+    fflush(fp);
+#ifndef _WIN32
+    if (fsync(fileno(fp)) != 0) {
+        fclose(fp);
+        remove(tmp_path);
+        return -1;
+    }
+#endif
+    if (fclose(fp) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
+    /* rename เดียวพอ (atomic บน POSIX) — ห้าม remove ก่อนไม่งั้นไฟล์หายตอน crash */
+    if (rename(tmp_path, g_db_path) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
     return 0;
 }
 
@@ -1130,7 +1218,9 @@ char *core_classify_page(int idx, const char *url, const char *page_text,
     /* hasCookie = cookie ที่ล็อกอินจริง (ไม่ใช่ cookie ของ guest ที่ได้มาหลังล็อกอินพลาด) */
     int has_valid_cookie = (ck_len > 100 && strcmp(status, "WORK") == 0) ? 1 : 0;
 
-    char *out = (char *)malloc(1024);
+    /* เดิม malloc(1024) แล้ว append ไม่จำกัด — note เป็น UTF-8 อาจยาวเกินจน heap overflow */
+    size_t need = escaped_len(status) + escaped_len(note) + 128;
+    char *out = (char *)malloc(need);
     if (!out) return NULL;
     char *p = out;
     *p++ = '{';
@@ -1140,15 +1230,165 @@ char *core_classify_page(int idx, const char *url, const char *page_text,
     return out;
 }
 
+#undef core_init
+#undef core_load_db
+#undef core_save_db
+#undef core_get_accounts_json
+#undef core_get_account
+#undef core_get_count
+#undef core_add_account
+#undef core_import_text
+#undef core_import_csv
+#undef core_export_csv
+#undef core_delete_indices
+#undef core_store_cookie
+#undef core_update_status
+#undef core_set_username
+#undef core_extract_roblosecurity
+#undef core_build_login_js
+#undef core_classify_page
+
+/* Public API: ทุก entry ถือ lock เดียวกัน → ไม่ให้ DB/count/accounts แข่งกัน */
+void core_init(const char *db_path) {
+    state_lock();
+    core_init_state(db_path);
+    state_unlock();
+}
+
+int core_load_db(void) {
+    state_lock();
+    int rc = core_load_db_state();
+    state_unlock();
+    return rc;
+}
+
+int core_save_db(void) {
+    state_lock();
+    int rc = core_save_db_state();
+    state_unlock();
+    return rc;
+}
+
+char *core_get_accounts_json(void) {
+    state_lock();
+    char *rc = core_get_accounts_json_state();
+    state_unlock();
+    return rc;
+}
+
+int core_get_account(int idx, Account *out_acc) {
+    state_lock();
+    int rc = core_get_account_state(idx, out_acc);
+    state_unlock();
+    return rc;
+}
+
+int core_get_count(void) {
+    state_lock();
+    int rc = core_get_count_state();
+    state_unlock();
+    return rc;
+}
+
+int core_add_account(const char *username, const char *password, const char *cookie) {
+    state_lock();
+    int rc = core_add_account_state(username, password, cookie);
+    state_unlock();
+    return rc;
+}
+
+int core_import_text(const char *text) {
+    state_lock();
+    int rc = core_import_text_state(text);
+    state_unlock();
+    return rc;
+}
+
+int core_import_csv(const char *csv_text) {
+    state_lock();
+    int rc = core_import_csv_state(csv_text);
+    state_unlock();
+    return rc;
+}
+
+char *core_export_csv(const int *indices, int count) {
+    state_lock();
+    char *rc = core_export_csv_state(indices, count);
+    state_unlock();
+    return rc;
+}
+
+int core_delete_indices(const int *indices, int count) {
+    state_lock();
+    int rc = core_delete_indices_state(indices, count);
+    state_unlock();
+    return rc;
+}
+
+int core_store_cookie(int idx, const char *username, const char *cookie,
+                      const char *status, const char *note) {
+    state_lock();
+    int rc = core_store_cookie_state(idx, username, cookie, status, note);
+    state_unlock();
+    return rc;
+}
+
+int core_update_status(int idx, const char *status, const char *note) {
+    state_lock();
+    int rc = core_update_status_state(idx, status, note);
+    state_unlock();
+    return rc;
+}
+
+int core_set_username(int idx, const char *username) {
+    state_lock();
+    int rc = core_set_username_state(idx, username);
+    state_unlock();
+    return rc;
+}
+
+int core_extract_roblosecurity(const char *raw_cookies, char *out_cookie, size_t out_size) {
+    state_lock();
+    int rc = core_extract_roblosecurity_state(raw_cookies, out_cookie, out_size);
+    state_unlock();
+    return rc;
+}
+
+char *core_build_login_js(const char *username, const char *password) {
+    state_lock();
+    char *rc = core_build_login_js_state(username, password);
+    state_unlock();
+    return rc;
+}
+
+char *core_classify_page(int idx, const char *url, const char *page_text,
+                         int has_arkose, const char *raw_cookies) {
+    state_lock();
+    char *rc = core_classify_page_state(idx, url, page_text, has_arkose, raw_cookies);
+    state_unlock();
+    return rc;
+}
+
 /* =========================================================================
  * Android JNI Bridge (called by com.rooo.dashboard.NativeBridge)
  * ========================================================================= */
 #ifdef __ANDROID__
 
+/* กัน (jsize)w*h*4 overflow — เดิมใช้ int 32-bit คูณแล้วติดลบ/ทับ */
+static int safe_rgba_bytes(jint w, jint h, jsize *out_bytes) {
+    if (w <= 0 || h <= 0) return 0;
+    int64_t px = (int64_t)w * (int64_t)h;
+    if (px <= 0 || px > (int64_t)INT32_MAX / 4) return 0;
+    *out_bytes = (jsize)(px * 4);
+    return 1;
+}
+
 JNIEXPORT void JNICALL
 Java_com_rooo_dashboard_NativeBridge_initDb(JNIEnv *env, jclass clazz, jstring jpath) {
     (void)clazz;
+    if (!jpath) return;
     const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+    if (!path) return;
     core_init(path);
     LOGI("Initialized C DB at %s (%d accounts)", path, core_get_count());
     (*env)->ReleaseStringUTFChars(env, jpath, path);
@@ -1175,9 +1415,24 @@ JNIEXPORT jint JNICALL
 Java_com_rooo_dashboard_NativeBridge_addAccount(JNIEnv *env, jclass clazz,
                                                 jstring juser, jstring jpass, jstring jcookie) {
     (void)clazz;
-    const char *u  = juser   ? (*env)->GetStringUTFChars(env, juser, NULL)   : "";
-    const char *p  = jpass   ? (*env)->GetStringUTFChars(env, jpass, NULL)   : "";
-    const char *ck = jcookie ? (*env)->GetStringUTFChars(env, jcookie, NULL) : "";
+    /* ต้องเช็คทีละตัว — GetStringUTFChars ตัวต่อไปห้ามเรียกตอนมี pending OOM */
+    const char *u = "", *p = "", *ck = "";
+    if (juser) {
+        u = (*env)->GetStringUTFChars(env, juser, NULL);
+        if (!u) return -1;
+    }
+    if (jpass) {
+        p = (*env)->GetStringUTFChars(env, jpass, NULL);
+        if (!p) { if (juser) (*env)->ReleaseStringUTFChars(env, juser, u); return -1; }
+    }
+    if (jcookie) {
+        ck = (*env)->GetStringUTFChars(env, jcookie, NULL);
+        if (!ck) {
+            if (juser) (*env)->ReleaseStringUTFChars(env, juser, u);
+            if (jpass) (*env)->ReleaseStringUTFChars(env, jpass, p);
+            return -1;
+        }
+    }
     int idx = core_add_account(u, p, ck);
     if (juser)   (*env)->ReleaseStringUTFChars(env, juser, u);
     if (jpass)   (*env)->ReleaseStringUTFChars(env, jpass, p);
@@ -1190,6 +1445,7 @@ Java_com_rooo_dashboard_NativeBridge_importText(JNIEnv *env, jclass clazz, jstri
     (void)clazz;
     if (!jtext) return 0;
     const char *txt = (*env)->GetStringUTFChars(env, jtext, NULL);
+    if (!txt) return 0;
     int added = core_import_text(txt);
     (*env)->ReleaseStringUTFChars(env, jtext, txt);
     return added;
@@ -1200,6 +1456,7 @@ Java_com_rooo_dashboard_NativeBridge_importCsv(JNIEnv *env, jclass clazz, jstrin
     (void)clazz;
     if (!jcsv) return 0;
     const char *csv = (*env)->GetStringUTFChars(env, jcsv, NULL);
+    if (!csv) return 0;
     int added = core_import_csv(csv);
     (*env)->ReleaseStringUTFChars(env, jcsv, csv);
     return added;
@@ -1213,6 +1470,7 @@ Java_com_rooo_dashboard_NativeBridge_exportCsv(JNIEnv *env, jclass clazz, jintAr
         jsize len = (*env)->GetArrayLength(env, jindices);
         if (len > 0) {
             jint *elems = (*env)->GetIntArrayElements(env, jindices, NULL);
+            if (!elems) return NULL;   /* OOM อยู่ใน pending — ห้ามเรียก JNI อีก */
             csv = core_export_csv((const int *)elems, (int)len);
             (*env)->ReleaseIntArrayElements(env, jindices, elems, JNI_ABORT);
         } else {
@@ -1232,7 +1490,9 @@ Java_com_rooo_dashboard_NativeBridge_deleteIndices(JNIEnv *env, jclass clazz, ji
     (void)clazz;
     if (!jindices) return 0;
     jsize len = (*env)->GetArrayLength(env, jindices);
+    if (len <= 0) return 0;
     jint *elems = (*env)->GetIntArrayElements(env, jindices, NULL);
+    if (!elems) return 0;
     int removed = core_delete_indices((const int *)elems, (int)len);
     (*env)->ReleaseIntArrayElements(env, jindices, elems, JNI_ABORT);
     return removed;
@@ -1245,9 +1505,22 @@ Java_com_rooo_dashboard_NativeBridge_storeCookieFromHeader(JNIEnv *env, jclass c
                                                            jstring jnote) {
     (void)clazz;
     if (!jrawCookieHeader) return -1;
-    const char *raw  = (*env)->GetStringUTFChars(env, jrawCookieHeader, NULL);
-    const char *user = juser ? (*env)->GetStringUTFChars(env, juser, NULL) : "";
-    const char *note = jnote ? (*env)->GetStringUTFChars(env, jnote, NULL) : "ดึงจากหน้าต่างที่เปิดค้างไว้";
+    const char *raw = (*env)->GetStringUTFChars(env, jrawCookieHeader, NULL);
+    if (!raw) return -1;
+    const char *user = "";
+    if (juser) {
+        user = (*env)->GetStringUTFChars(env, juser, NULL);
+        if (!user) { (*env)->ReleaseStringUTFChars(env, jrawCookieHeader, raw); return -1; }
+    }
+    const char *note = "ดึงจากหน้าต่างที่เปิดค้างไว้";
+    if (jnote) {
+        note = (*env)->GetStringUTFChars(env, jnote, NULL);
+        if (!note) {
+            (*env)->ReleaseStringUTFChars(env, jrawCookieHeader, raw);
+            if (juser) (*env)->ReleaseStringUTFChars(env, juser, user);
+            return -1;
+        }
+    }
 
     char ck[MAX_COOKIE];
     int len = core_extract_roblosecurity(raw, ck, sizeof(ck));
@@ -1266,8 +1539,19 @@ JNIEXPORT void JNICALL
 Java_com_rooo_dashboard_NativeBridge_updateStatus(JNIEnv *env, jclass clazz,
                                                   jint idx, jstring jstatus, jstring jnote) {
     (void)clazz;
-    const char *st = jstatus ? (*env)->GetStringUTFChars(env, jstatus, NULL) : "UNKNOWN";
-    const char *nt = jnote   ? (*env)->GetStringUTFChars(env, jnote, NULL)   : "";
+    const char *st = "UNKNOWN";
+    if (jstatus) {
+        st = (*env)->GetStringUTFChars(env, jstatus, NULL);
+        if (!st) return;
+    }
+    const char *nt = "";
+    if (jnote) {
+        nt = (*env)->GetStringUTFChars(env, jnote, NULL);
+        if (!nt) {
+            if (jstatus) (*env)->ReleaseStringUTFChars(env, jstatus, st);
+            return;
+        }
+    }
     core_update_status((int)idx, st, nt);
     if (jstatus) (*env)->ReleaseStringUTFChars(env, jstatus, st);
     if (jnote)   (*env)->ReleaseStringUTFChars(env, jnote, nt);
@@ -1279,6 +1563,7 @@ Java_com_rooo_dashboard_NativeBridge_setUsername(JNIEnv *env, jclass clazz,
     (void)clazz;
     if (!juser) return -1;
     const char *name = (*env)->GetStringUTFChars(env, juser, NULL);
+    if (!name) return -1;
     int rc = core_set_username((int)idx, name);
     (*env)->ReleaseStringUTFChars(env, juser, name);
     return rc;
@@ -1293,6 +1578,7 @@ Java_com_rooo_dashboard_NativeBridge_getAccountField(JNIEnv *env, jclass clazz,
         return (*env)->NewStringUTF(env, "");
     }
     const char *f = (*env)->GetStringUTFChars(env, jfield, NULL);
+    if (!f) return NULL;   /* pending OOM — อย่า NewStringUTF ซ้อน */
     const char *val = "";
     if (strcmp(f, "username") == 0) val = acc.username;
     else if (strcmp(f, "password") == 0) val = acc.password;
@@ -1322,9 +1608,23 @@ Java_com_rooo_dashboard_NativeBridge_classifyPage(JNIEnv *env, jclass clazz,
                                                   jstring jpageText, jboolean hasArkose,
                                                   jstring jrawCookies) {
     (void)clazz;
-    const char *url = jurl ? (*env)->GetStringUTFChars(env, jurl, NULL) : "";
-    const char *txt = jpageText ? (*env)->GetStringUTFChars(env, jpageText, NULL) : "";
-    const char *ck  = jrawCookies ? (*env)->GetStringUTFChars(env, jrawCookies, NULL) : "";
+    const char *url = "", *txt = "", *ck = "";
+    if (jurl) {
+        url = (*env)->GetStringUTFChars(env, jurl, NULL);
+        if (!url) return NULL;
+    }
+    if (jpageText) {
+        txt = (*env)->GetStringUTFChars(env, jpageText, NULL);
+        if (!txt) { if (jurl) (*env)->ReleaseStringUTFChars(env, jurl, url); return NULL; }
+    }
+    if (jrawCookies) {
+        ck = (*env)->GetStringUTFChars(env, jrawCookies, NULL);
+        if (!ck) {
+            if (jurl) (*env)->ReleaseStringUTFChars(env, jurl, url);
+            if (jpageText) (*env)->ReleaseStringUTFChars(env, jpageText, txt);
+            return NULL;   /* pending OOM — ปล่อย Java เป็นคน throw */
+        }
+    }
 
     char *json = core_classify_page((int)idx, url, txt, hasArkose ? 1 : 0, ck);
 
@@ -1347,29 +1647,36 @@ Java_com_rooo_dashboard_NativeBridge_botMatchTemplate(JNIEnv *env, jclass clazz,
         jint step, jintArray joutRect) {
     (void)clazz;
     if (!jimg || !jtpl || !joutRect) return 0.0;
-    jsize ilen = (*env)->GetArrayLength(env, jimg);
-    jsize tlen = (*env)->GetArrayLength(env, jtpl);
-    if (ilen < (jsize)w * h * 4 || tlen < (jsize)tw * th * 4) return 0.0;
+    jsize need_img = 0, need_tpl = 0;
+    if (!safe_rgba_bytes(w, h, &need_img) || !safe_rgba_bytes(tw, th, &need_tpl)) return 0.0;
+    if ((*env)->GetArrayLength(env, jimg) < need_img) return 0.0;
+    if ((*env)->GetArrayLength(env, jtpl) < need_tpl) return 0.0;
+    if ((*env)->GetArrayLength(env, joutRect) < 4) return 0.0;
 
-    jbyte *img = (*env)->GetByteArrayElements(env, jimg, NULL);
-    jbyte *tpl = (*env)->GetByteArrayElements(env, jtpl, NULL);
-    jint *rect = (*env)->GetIntArrayElements(env, joutRect, NULL);
-    if (!img || !tpl || !rect) {
-        if (img) (*env)->ReleaseByteArrayElements(env, jimg, img, JNI_ABORT);
-        if (tpl) (*env)->ReleaseByteArrayElements(env, jtpl, tpl, JNI_ABORT);
-        if (rect) (*env)->ReleaseIntArrayElements(env, joutRect, rect, JNI_ABORT);
+    /* copy สั้น ๆ แล้วปล่อย array — อย่าถือ JNI element pointer ไว้ตลอด NCC */
+    unsigned char *img = (unsigned char *)malloc((size_t)need_img);
+    unsigned char *tpl = (unsigned char *)malloc((size_t)need_tpl);
+    if (!img || !tpl) {
+        free(img);
+        free(tpl);
+        return 0.0;
+    }
+    (*env)->GetByteArrayRegion(env, jimg, 0, need_img, (jbyte *)img);
+    (*env)->GetByteArrayRegion(env, jtpl, 0, need_tpl, (jbyte *)tpl);
+    if ((*env)->ExceptionCheck(env)) {
+        free(img);
+        free(tpl);
         return 0.0;
     }
 
     BotRect r = {0, 0, 0, 0};
-    double score = bot_match_template((const unsigned char *)img, (int)w, (int)h,
-                                      (const unsigned char *)tpl, (int)tw, (int)th,
+    double score = bot_match_template(img, (int)w, (int)h,
+                                      tpl, (int)tw, (int)th,
                                       (int)step, &r);
-    rect[0] = r.x1; rect[1] = r.y1; rect[2] = r.x2; rect[3] = r.y2;
-
-    (*env)->ReleaseByteArrayElements(env, jimg, img, JNI_ABORT);
-    (*env)->ReleaseByteArrayElements(env, jtpl, tpl, JNI_ABORT);
-    (*env)->ReleaseIntArrayElements(env, joutRect, rect, 0);
+    free(img);
+    free(tpl);
+    jint rect[4] = {(jint)r.x1, (jint)r.y1, (jint)r.x2, (jint)r.y2};
+    (*env)->SetIntArrayRegion(env, joutRect, 0, 4, rect);
     return (jdouble)score;
 }
 
@@ -1379,24 +1686,25 @@ Java_com_rooo_dashboard_NativeBridge_botFindColor(JNIEnv *env, jclass clazz,
         jint rgb, jint tol, jint min_area, jintArray joutPt) {
     (void)clazz;
     if (!jimg || !joutPt) return 0;
-    jsize ilen = (*env)->GetArrayLength(env, jimg);
-    if (ilen < (jsize)w * h * 4) return 0;
+    jsize need_img = 0;
+    if (!safe_rgba_bytes(w, h, &need_img)) return 0;
+    if ((*env)->GetArrayLength(env, jimg) < need_img) return 0;
+    if ((*env)->GetArrayLength(env, joutPt) < 2) return 0;
 
-    jbyte *img = (*env)->GetByteArrayElements(env, jimg, NULL);
-    jint *pt = (*env)->GetIntArrayElements(env, joutPt, NULL);
-    if (!img || !pt) {
-        if (img) (*env)->ReleaseByteArrayElements(env, jimg, img, JNI_ABORT);
-        if (pt) (*env)->ReleaseIntArrayElements(env, joutPt, pt, JNI_ABORT);
+    unsigned char *img = (unsigned char *)malloc((size_t)need_img);
+    if (!img) return 0;
+    (*env)->GetByteArrayRegion(env, jimg, 0, need_img, (jbyte *)img);
+    if ((*env)->ExceptionCheck(env)) {
+        free(img);
         return 0;
     }
 
     int x = 0, y = 0;
-    int area = bot_find_color((const unsigned char *)img, (int)w, (int)h,
+    int area = bot_find_color(img, (int)w, (int)h,
                               (unsigned int)rgb, (int)tol, (int)min_area, &x, &y);
-    pt[0] = x; pt[1] = y;
-
-    (*env)->ReleaseByteArrayElements(env, jimg, img, JNI_ABORT);
-    (*env)->ReleaseIntArrayElements(env, joutPt, pt, 0);
+    free(img);
+    jint pt[2] = {(jint)x, (jint)y};
+    (*env)->SetIntArrayRegion(env, joutPt, 0, 2, pt);
     return (jint)area;
 }
 

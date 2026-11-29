@@ -52,6 +52,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -59,6 +60,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
@@ -119,9 +121,9 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileUploadCallback;
     private String pendingCsvExport = "";
 
-    private int activeAccountIdx = -1;
+    private volatile int activeAccountIdx = -1;
     private boolean autoFillPending = false;
-    private boolean browserOpen = false;
+    private volatile boolean browserOpen = false;
     private boolean currentCleanSession = true;
     private boolean currentAutoFill = true;
     private boolean autoCheckMode = false;
@@ -131,12 +133,20 @@ public class MainActivity extends Activity {
     private String lastNote = "";
     private String lastGrabStatus = "";
     private int autoRetryCount = 0;
-    private int openToken = 0;
+    private volatile int openToken = 0;
+    private final Object sessionStateLock = new Object();
     private boolean skipScheduled = false;
     private Runnable advanceRunnable = null;   // แทนที่ delay ได้ (กัน delay เก่าค้างบังปุ่มดึงใหม่)
 
-    private final List<Integer> accountQueue = new ArrayList<>();
+    private final List<Integer> accountQueue = Collections.synchronizedList(new ArrayList<>());
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean destroyed = false;
+    private volatile ExecutorService cookieCheckExecutor;
+    private final Object cookieExecLock = new Object();
+    private final AtomicBoolean classifyInFlight = new AtomicBoolean(false);
+    /* แยกงานหนักออกจาก UI thread: C classifier/DB write และการถอดรหัสรูปต้นแบบ */
+    private final ExecutorService classifyExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService botDecodeExecutor = Executors.newSingleThreadExecutor();
 
     /* Auto-Hold Bot (พอร์ตจาก FFFFFF/bot.py) */
     private AutoHoldBot autoHoldBot;
@@ -189,15 +199,19 @@ public class MainActivity extends Activity {
     }
 
     private String readWebViewText() {
-        if (robloxWebView == null) {
+        if (destroyed || robloxWebView == null) {
             lastTextDiag = "ยังไม่มี WebView — เปิดแผง browser ก่อน";
             return "";
         }
         final String[] out = {""};
         final CountDownLatch latch = new CountDownLatch(1);
         runOnUiThread(() -> {
+            if (destroyed) {
+                latch.countDown();
+                return;
+            }
             try {
-                injectShadowHook(robloxWebView);
+                /* hook ถูกติดตั้งใน onPageStarted แล้ว — ไม่ต้องยิงทุกครั้งที่อ่านข้อความ */
                 /* evaluateJavascript จะ JSON-encode ผลลัพธ์อยู่แล้ว → return object ตรง ๆ
                  * walk() รวม body + iframe + shadow DOM (open และ closed ที่ hook ไว้) */
                 robloxWebView.evaluateJavascript(
@@ -270,15 +284,24 @@ public class MainActivity extends Activity {
     private final Runnable liveInspectorRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!browserOpen || browserContainer.getVisibility() != View.VISIBLE) {
+            if (destroyed || !browserOpen || robloxWebView == null
+                    || browserContainer == null
+                    || browserContainer.getVisibility() != View.VISIBLE) {
                 return;
             }
             inspectCurrentRobloxPage();
             /* ห่างขึ้นจาก 1500ms → 2200ms: ลดภาระ evaluateJavascript WebView
              * (ยังไวอยู่เพราะ onPageFinished + ปุ่มดึงเรียก inspect ทันทีอยู่แล้ว) */
-            mainHandler.postDelayed(this, 2200);
+            scheduleInspector(2200);
         }
     };
+
+    /** ใช้ทางเดียวเพื่อไม่ให้ inspector ตัวเดิมค้างซ้อนกันหลังเปลี่ยนไอดี/ลองใหม่ */
+    private void scheduleInspector(long delayMs) {
+        if (destroyed) return;
+        mainHandler.removeCallbacks(liveInspectorRunnable);
+        mainHandler.postDelayed(liveInspectorRunnable, delayMs);
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -297,23 +320,6 @@ public class MainActivity extends Activity {
         autoHoldBot.setCaptureProvider(webCaptureProvider);
         autoHoldBot.setTouchProvider(webTouchProvider);
         autoHoldBot.setTextProvider(webTextProvider);
-        try {
-            android.content.pm.PackageInfo pi = getPackageManager()
-                    .getPackageInfo(getPackageName(), 0);
-            autoHoldBot.note("🧩 แอปเวอร์ชัน " + pi.versionName
-                    + " (build " + pi.versionCode + ")", "#8ecbff");
-        } catch (Exception ignored) {
-        }
-        String crashAtStart = readCrashText();
-        if (!crashAtStart.isEmpty()) {
-            autoHoldBot.note("⚠️ พบ crash ล่าสุด — คัดลอก stack trace ใส่คลิปบอร์ดให้แล้ว", "#c0392b");
-            try {
-                ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cb != null) cb.setPrimaryClip(ClipData.newPlainText("rooo-crash", crashAtStart));
-                Toast.makeText(this, "คัดลอก stack trace แล้ว — วางมาให้ผมได้เลย", Toast.LENGTH_LONG).show();
-            } catch (Exception ignored) {
-            }
-        }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#1e1e1e"));
@@ -519,15 +525,33 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                if (autoFillPending && url != null && url.contains("/login") && activeAccountIdx >= 0) {
+                final int idx = activeAccountIdx;
+                final int token = openToken;
+                if (!destroyed && autoFillPending && url != null && url.contains("/login") && idx >= 0) {
                     autoFillPending = false;
-                    String js = NativeBridge.buildLoginJs(activeAccountIdx);
-                    if (js != null && !js.isEmpty()) {
-                        view.evaluateJavascript(js, null);
+                    /* buildLoginJs ต้องถือ g_state_mutex — อย่าทำบน UI thread */
+                    try {
+                        classifyExecutor.execute(() -> {
+                            final String js = NativeBridge.buildLoginJs(idx);
+                            view.post(() -> {
+                                if (!destroyed && browserOpen && activeAccountIdx == idx
+                                        && token == openToken
+                                        && js != null && !js.isEmpty()
+                                        && robloxWebView == view) {
+                                    view.evaluateJavascript(js, null);
+                                }
+                            });
+                        });
+                    } catch (Exception ignored) {
                     }
                     // ไม่จับเวลา — รอเหตุการณ์จากหน้าเว็บอย่างเดียว
                 }
-                mainHandler.postDelayed(() -> inspectCurrentRobloxPage(), 500);
+                mainHandler.postDelayed(() -> {
+                    /* กันหน้าเก่าส่ง onPageFinished ช้า� แล้วไป classify ไอดีใหม่ */
+                    if (!destroyed && browserOpen && token == openToken && idx == activeAccountIdx) {
+                        inspectCurrentRobloxPage();
+                    }
+                }, 500);
             }
         });
 
@@ -539,18 +563,40 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+
+        /* ตอนนี้ dashWebView/botBadge มีแล้ว — note จะไม่ถูก swallow เหมือนตอน onCreate ตอนต้น */
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            autoHoldBot.note("🧩 แอปเวอร์ชัน " + pi.versionName
+                    + " (build " + pi.versionCode + ")", "#8ecbff");
+        } catch (Exception ignored) {
+        }
+        String crashAtStart = readCrashText();
+        if (!crashAtStart.isEmpty()) {
+            autoHoldBot.note("⚠️ พบ crash ล่าสุด — คัดลอก stack trace ใส่คลิปบอร์ดให้แล้ว", "#c0392b");
+            try {
+                ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cb != null) cb.setPrimaryClip(ClipData.newPlainText("rooo-crash", crashAtStart));
+                Toast.makeText(this, "คัดลอก stack trace แล้ว — วางมาให้ผมได้เลย", Toast.LENGTH_LONG).show();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void inspectCurrentRobloxPage() {
-        if (!browserOpen || activeAccountIdx < 0) return;
+        if (destroyed || !browserOpen || activeAccountIdx < 0 || robloxWebView == null) return;
         /* ระหว่างบอท WebView กำลังกดค้าง/สแกนหน้าเกม ไม่ต้องตรวจสถานะหรือเปลี่ยนหน้า
          * (การ navigate/ปิดแผงจะทำให้บอทหลุดโฟกัสและจับภาพไม่ได้) */
         if (botRunningInWebView()) return;
 
         final int idx = activeAccountIdx;
-        robloxWebView.evaluateJavascript(JS_INSPECT_PAGE, value -> {
-            if (!browserOpen || activeAccountIdx != idx) return;
-            String url = robloxWebView.getUrl() != null ? robloxWebView.getUrl() : "";
+        final int token = openToken;
+        final WebView wv = robloxWebView;
+        wv.evaluateJavascript(JS_INSPECT_PAGE, value -> {
+            if (destroyed || !browserOpen || activeAccountIdx != idx || token != openToken
+                    || robloxWebView != wv || botRunningInWebView()) return;
+            String url = wv.getUrl() != null ? wv.getUrl() : "";
             String pageText = "";
             boolean hasArkose = false;
 
@@ -571,124 +617,157 @@ public class MainActivity extends Activity {
             CookieManager cm = CookieManager.getInstance();
             String c1 = cm.getCookie("https://www.roblox.com");
             String c2 = cm.getCookie("https://roblox.com");
-            String combinedCookies = (c1 != null ? c1 : "") + "; " + (c2 != null ? c2 : "");
+            final String finalUrl = url;
+            final String finalText = pageText;
+            final boolean finalArkose = hasArkose;
+            final String finalCookies = (c1 != null ? c1 : "") + "; " + (c2 != null ? c2 : "");
 
-            String resJson = NativeBridge.classifyPage(idx, url, pageText, hasArkose, combinedCookies);
+            /* C classifier + เขียน accounts.json อาจหนัก — เอาไปทำบน worker แล้วค่อยกลับมาแตะ UI */
+            /* กัน task ค้างซ้อนกันจนเขียนสถานะเดิมซ้ำ/คิวโป่งพอง */
+            if (!classifyInFlight.compareAndSet(false, true)) return;
             try {
-                JSONObject res = new JSONObject(resJson);
-                String st = res.optString("status", "UNKNOWN");
-                String note = res.optString("note", "");
-                boolean hasCk = res.optBoolean("hasCookie", false);
-
-                // หน้า Security Notification (ไอดีถูกล็อกชั่วคราว) — จับใน Java อีกชั้น
-                // เผื่อ native classifier อ่านข้อความไม่ครบ แล้วเผลอบันทึกเป็น WORK
-                boolean secLock = looksLikeSecurityLock(pageText);
-                if (secLock) {
-                    st = "LOCKED";
-                    note = "ไอดีถูกล็อก (Security Notification) — กด 'Recover your account' ในหน้าต่าง";
-                    hasCk = false;
-                    if (idx >= 0) NativeBridge.updateStatus(idx, "LOCKED", note);
-                }
-
-                lastStatus = st;
-                lastNote = note;
-
-                // 1. ถ้าได้ Cookie แล้ว → บันทึกแล้วไปไอดีถัดไปทันที
-                //    (C classifier เซฟ cookie ลง DB ให้แล้วที่นี่ — เหลือแค่เดินคิว)
-                //    ต้องทำงานทุกโหมด รวมปุ่ม "▶ เปิด" ธรรมดาที่ autoCheck/autoAdvance เป็น false
-                if (hasCk) {
-                    browserStatusBadge.setText("สถานะ: " + st + " — " + note);
-                    browserStatusBadge.setTextColor(Color.parseColor("#44ff77"));
-                    notifyDashboard(null);
-                    if (autoCheckMode || autoAdvanceMode || !accountQueue.isEmpty()) {
-                        scheduleAdvance(400);
+                classifyExecutor.execute(() -> {
+                    try {
+                        /* อย่าให้ task ค้างไปเขียน accounts.json ของไอดี/เซสชันที่ปิดไปแล้ว */
+                        if (destroyed || !browserOpen || activeAccountIdx != idx || token != openToken
+                                || botRunningInWebView()) return;
+                        final String resJson;
+                        try {
+                            /* ล็อกเดียวกับการเปลี่ยนไอดี/ปิดแผง — กัน session เปลี่ยนระหว่างเช็คกับเขียน DB */
+                            synchronized (sessionStateLock) {
+                                if (destroyed || !browserOpen || activeAccountIdx != idx
+                                        || token != openToken || botRunningInWebView()) return;
+                                resJson = NativeBridge.classifyPage(idx, finalUrl, finalText,
+                                        finalArkose, finalCookies);
+                            }
+                        } catch (Throwable ignored) {
+                            return;
+                        }
+                        runOnUiThread(() -> {
+                            if (destroyed || !browserOpen || activeAccountIdx != idx || token != openToken
+                                    || robloxWebView != wv || botRunningInWebView()) {
+                                return;
+                            }
+                            handleInspectionResult(idx, finalUrl, finalText, resJson);
+                        });
+                    } finally {
+                        classifyInFlight.set(false);
                     }
-                    return;
-                }
+                });
+            } catch (Exception ignored) {
+                classifyInFlight.set(false);
+            }
+        });
+    }
 
-                // 2. ข้ามแต่ รีโคบเวอร์ลี กับ รหัสไม่ตรง (ไม่รีลองใหม่)
-                if (isSkipStatus(st)) {
-                    String hex = "BADPASS".equals(st) ? "#ff6666" : "#ff8844";
-                    browserStatusBadge.setText("สถานะ: " + st + " — " + note);
-                    browserStatusBadge.setTextColor(Color.parseColor(hex));
-                    notifyDashboard(null);
+    /** ผลลัพธ์จาก C classifier — เรียกบน UI thread เท่านั้น */
+    private void handleInspectionResult(int idx, String url, String pageText, String resJson) {
+        try {
+            JSONObject res = new JSONObject(resJson);
+            String st = res.optString("status", "UNKNOWN");
+            String note = res.optString("note", "");
+            boolean hasCk = res.optBoolean("hasCookie", false);
+
+            // หน้า Security Notification (ไอดีถูกล็อกชั่วคราว) — จับใน Java อีกชั้น
+            // เผื่อ native classifier อ่านข้อความไม่ครบ แล้วเผลอบันทึกเป็น WORK
+            boolean secLock = looksLikeSecurityLock(pageText);
+            if (secLock) {
+                st = "LOCKED";
+                note = "ไอดีถูกล็อก (Security Notification) — กด 'Recover your account' ในหน้าต่าง";
+                hasCk = false;
+                if (idx >= 0) NativeBridge.updateStatus(idx, "LOCKED", note);
+            }
+
+            lastStatus = st;
+            lastNote = note;
+
+            // 1. ถ้าได้ Cookie แล้ว → บันทึกแล้วไปไอดีถัดไปทันที
+            if (hasCk) {
+                browserStatusBadge.setText("สถานะ: " + st + " — " + note);
+                browserStatusBadge.setTextColor(Color.parseColor("#44ff77"));
+                notifyDashboard(null);
+                if (autoCheckMode || autoAdvanceMode || !accountQueue.isEmpty()) {
+                    scheduleAdvance(400);
+                }
+                return;
+            }
+
+            // 2. ข้ามแต่ รีโคบเวอร์ลี กับ รหัสไม่ตรง (ไม่รีลองใหม่)
+            if (isSkipStatus(st)) {
+                String hex = "BADPASS".equals(st) ? "#ff6666" : "#ff8844";
+                browserStatusBadge.setText("สถานะ: " + st + " — " + note);
+                browserStatusBadge.setTextColor(Color.parseColor(hex));
+                notifyDashboard(null);
+                if (!noticedStatus.equals(st)) {
+                    noticedStatus = st;
+                    notifyDashboard("ติด " + st + " — ข้ามไอดีนี้ ไปตัวถัดไป");
+                }
+                if (!skipScheduled) {
+                    skipScheduled = true;
+                    mainHandler.postDelayed(this::skipCurrentAccount, 1000);
+                }
+                return;
+            }
+
+            // 3. ขึ้น VERIFY/CAPTCHA → ค้างหน้าต่างไว้รอผู้ใช้กดยืนยันเอง
+            if ("VERIFY".equals(st) || "CAPTCHA".equals(st)) {
+                browserStatusBadge.setText("สถานะ: " + st
+                        + " — กดยืนยันในหน้าต่าง ระบบจะดึง cookie ให้เอง");
+                browserStatusBadge.setTextColor(Color.parseColor("#ffaa00"));
+                notifyDashboard(null);
+                return;
+            }
+
+            // 4. เฉพาะ RETRY → รีลองใหม่
+            if ("RETRY".equals(st)) {
+                browserStatusBadge.setText("สถานะ: " + st + " — " + note);
+                browserStatusBadge.setTextColor(Color.parseColor("#ffcc44"));
+                notifyDashboard(null);
+                if (autoRetryCount < 3) {
+                    maybeAutoRetry(st);
+                } else if (!skipScheduled) {
+                    skipScheduled = true;
+                    notifyDashboard("ลองใหม่ครบ 3 ครั้งแล้วยังติด " + st + " — ข้ามไอดีนี้");
+                    mainHandler.postDelayed(this::skipCurrentAccount, 1200);
+                }
+                return;
+            }
+
+            // 4.5 สถานะล็อก/แบน/2FA — หยุดรอ ไม่รีลองใหม่
+            if ("LOCKED".equals(st) || "BAN".equals(st) || "2FA".equals(st)) {
+                browserStatusBadge.setText("สถานะ: " + st + " — " + note);
+                browserStatusBadge.setTextColor(Color.parseColor("BAN".equals(st) ? "#ff5555" : "#ff8844"));
+                boolean hasNext = autoAdvanceMode || !accountQueue.isEmpty();
+                if (hasNext && (secLock || "BAN".equals(st))) {
                     if (!noticedStatus.equals(st)) {
                         noticedStatus = st;
-                        notifyDashboard("ติด " + st + " — ข้ามไอดีนี้ ไปตัวถัดไป");
-                    }
-                    if (!skipScheduled) {
-                        skipScheduled = true;
-                        mainHandler.postDelayed(this::skipCurrentAccount, 1000);
-                    }
-                    return;
-                }
-
-                // 3. ขึ้น VERIFY/CAPTCHA → ค้างหน้าต่างไว้รอผู้ใช้กดยืนยันเอง
-                //    ไม่จับเวลา / ไม่รีลอง / ไม่ข้ามไอดีกลางทาง
-                //    เมื่อยืนยันเสร็จ hasCookie จะเป็น true แล้วระบบดึง cookie + ไปตัวถัดไปเอง
-                if ("VERIFY".equals(st) || "CAPTCHA".equals(st)) {
-                    browserStatusBadge.setText("สถานะ: " + st
-                            + " — กดยืนยันในหน้าต่าง ระบบจะดึง cookie ให้เอง");
-                    browserStatusBadge.setTextColor(Color.parseColor("#ffaa00"));
-                    notifyDashboard(null);
-                    return;
-                }
-
-                // 4. เฉพาะ RETRY (Something went wrong / เกิดข้อผิดพลาดที่รีเซ็ตหน้า) → รีลองใหม่
-                if ("RETRY".equals(st)) {
-                    browserStatusBadge.setText("สถานะ: " + st + " — " + note);
-                    browserStatusBadge.setTextColor(Color.parseColor("#ffcc44"));
-                    notifyDashboard(null);
-                    if (autoRetryCount < 3) {
-                        maybeAutoRetry(st);
-                    } else if (!skipScheduled) {
-                        skipScheduled = true;
-                        notifyDashboard("ลองใหม่ครบ 3 ครั้งแล้วยังติด " + st + " — ข้ามไอดีนี้");
-                        mainHandler.postDelayed(this::skipCurrentAccount, 1200);
-                    }
-                    return;
-                }
-
-                // 4.5 สถานะล็อก/แบน/2FA — หยุดรอ ไม่รีลองใหม่
-                if ("LOCKED".equals(st) || "BAN".equals(st) || "2FA".equals(st)) {
-                    browserStatusBadge.setText("สถานะ: " + st + " — " + note);
-                    browserStatusBadge.setTextColor(Color.parseColor("BAN".equals(st) ? "#ff5555" : "#ff8844"));
-                    // หน้า Security Notification (กู้คืนบัญชี) กับ BAN = ใช้งานไม่ได้แล้ว
-                    // จึงไปไอดีถัดไปให้เอง (ถ้ามีคิวเหลือ) ส่วน "ยืนยันว่าเป็นมนุษย์" / 2FA ต้องรอผู้ใช้กดเอง
-                    boolean hasNext = autoAdvanceMode || !accountQueue.isEmpty();
-                    if (hasNext && (secLock || "BAN".equals(st))) {
-                        if (!noticedStatus.equals(st)) {
-                            noticedStatus = st;
-                            notifyDashboard("ติด " + st + " — ตรวจไอดีที่เหลือให้อัตโนมัติ");
-                        } else {
-                            notifyDashboard(null);
-                        }
-                        if (!skipScheduled) {
-                            skipScheduled = true;
-                            skipCurrentAccount();
-                        }
+                        notifyDashboard("ติด " + st + " — ตรวจไอดีที่เหลือให้อัตโนมัติ");
                     } else {
                         notifyDashboard(null);
                     }
-                    return;
+                    if (!skipScheduled) {
+                        skipScheduled = true;
+                        skipCurrentAccount();
+                    }
+                } else {
+                    notifyDashboard(null);
                 }
-
-                // 5. อยู่หน้าล็อกอิน หรือสถานะอื่นๆ
-                /* กันเคส "กำลังเตรียมเซสชัน..." ค้างแล้วไม่ไปรหัสต่อไป:
-                 * Roblox อาจ redirect เข้า /login แบบ SPA → onPageFinished ไม่ส่ง URL /login
-                 * เลยไม่เคยฉีด JS กรอกรหัส (buildLoginJs มี guard กันฉีดซ้ำอยู่แล้ว) */
-                if (autoFillPending && url != null && url.contains("/login") && activeAccountIdx >= 0) {
-                    autoFillPending = false;
-                    String js = NativeBridge.buildLoginJs(activeAccountIdx);
-                    if (js != null && !js.isEmpty()) robloxWebView.evaluateJavascript(js, null);
-                }
-                browserStatusBadge.setText(autoFillPending
-                        ? "กำลังเตรียมเซสชันและกรอกรหัส..."
-                        : "กำลังล็อกอิน / ตรวจสอบสถานะ...");
-                browserStatusBadge.setTextColor(Color.parseColor("#99ccff"));
-            } catch (Exception ignored) {
+                return;
             }
-        });
+
+            // 5. อยู่หน้าล็อกอิน หรือสถานะอื่นๆ
+            if (autoFillPending && url != null && url.contains("/login") && idx >= 0
+                    && robloxWebView != null) {
+                autoFillPending = false;
+                String js = NativeBridge.buildLoginJs(idx);
+                if (js != null && !js.isEmpty()) robloxWebView.evaluateJavascript(js, null);
+            }
+            browserStatusBadge.setText(autoFillPending
+                    ? "กำลังเตรียมเซสชันและกรอกรหัส..."
+                    : "กำลังล็อกอิน / ตรวจสอบสถานะ...");
+            browserStatusBadge.setTextColor(Color.parseColor("#99ccff"));
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -757,19 +836,22 @@ public class MainActivity extends Activity {
 
     private void clearBrowserSession(Runnable afterClear) {
         CookieManager cm = CookieManager.getInstance();
-        cm.removeAllCookies(value -> {
+        cm.removeAllCookies(value -> runOnUiThread(() -> {
+            if (destroyed || robloxWebView == null) return;
             cm.flush();
             /* ลบ storage/cache ทุกครั้งที่สลับไอดีทำให้คิวกระตุกมาก —
              * cookie ถูกล้างแล้วพอสำหรับแยกเซสชัน (web storage ของ roblox เดินผ่าน cookie หลัก)
              * คง clearHistory ไว้ให้ปุ่ม back ไม่ย้อนกลับไปไอดีเก่า */
             robloxWebView.clearHistory();
             if (afterClear != null) afterClear.run();
-        });
+        }));
     }
 
     private void startAccountQueue(int[] idxs, boolean cleanSession, boolean autoFill,
                                    boolean isCheckMode, boolean autoAdvance) {
-        accountQueue.clear();
+        synchronized (accountQueue) {
+            accountQueue.clear();
+        }
         int total = NativeBridge.getAccountCount();
         if (idxs != null && idxs.length > 0) {
             for (int i : idxs) {
@@ -787,8 +869,11 @@ public class MainActivity extends Activity {
         autoAdvanceMode = autoAdvance;
         cancelScheduledAdvance();
 
-        if (!accountQueue.isEmpty()) {
-            int first = accountQueue.remove(0);
+        int first = -1;
+        synchronized (accountQueue) {
+            if (!accountQueue.isEmpty()) first = accountQueue.remove(0);
+        }
+        if (first >= 0) {
             openAccountInWebView(first, cleanSession, autoFill);
         } else {
             openAccountInWebView(-1, cleanSession, false);
@@ -796,15 +881,17 @@ public class MainActivity extends Activity {
     }
 
     private void openAccountInWebView(int idx, boolean cleanSession, boolean autoFill) {
-        activeAccountIdx = idx;
-        browserOpen = true;
+        synchronized (sessionStateLock) {
+            activeAccountIdx = idx;
+            browserOpen = true;
+            openToken++;
+        }
         noticedStatus = "";
         lastStatus = "";
         lastNote = "";
         autoRetryCount = 0;
         skipScheduled = false;
         cancelScheduledAdvance();   // ยกเลิก delay เก่าของไอดีก่อนหน้า (กันข้ามไอดี/ค้าง)
-        openToken++;
 
         int total = NativeBridge.getAccountCount();
         String user = idx >= 0 ? NativeBridge.getAccountField(idx, "username") : "";
@@ -819,8 +906,10 @@ public class MainActivity extends Activity {
         browserContainer.setVisibility(View.VISIBLE);
 
         mainHandler.removeCallbacks(liveInspectorRunnable);
+        final int token = openToken;
 
         Runnable launch = () -> {
+            if (destroyed || !browserOpen || token != openToken || robloxWebView == null) return;
             /* ค้าง autoFill ไว้แม้มี cookie เดิม: ถ้า cookie หมดอายุแล้ว /home จะ redirect
              * ไป /login → onPageFinished/inspector จะฉีดรหัสให้แทน (ไม่ติดหน้าเตรียมเซสชัน) */
             autoFillPending = autoFill && (idx >= 0);
@@ -833,11 +922,10 @@ public class MainActivity extends Activity {
             } else {
                 robloxWebView.loadUrl("https://www.roblox.com/login");
             }
-            mainHandler.postDelayed(liveInspectorRunnable, 1500);
+            scheduleInspector(1500);
             /* เปิดเซสชันเสร็จ → ให้บอทเริ่มเอง (รอโหลดหน้า 1.5 วิก่อนแคปภาพ) */
-            final int token = openToken;
             mainHandler.postDelayed(() -> {
-                if (browserOpen && token == openToken) {
+                if (!destroyed && browserOpen && token == openToken) {
                     try {
                         startBotFromSession();
                     } catch (Throwable t) {
@@ -989,8 +1077,11 @@ public class MainActivity extends Activity {
     /* ไปไอดีถัดไปในคิว โดยไม่ดึง cookie ซ้ำ */
     private void advanceToNext() {
         if (!browserOpen) return;
-        if (!accountQueue.isEmpty()) {
-            int nextIdx = accountQueue.remove(0);
+        int nextIdx = -1;
+        synchronized (accountQueue) {
+            if (!accountQueue.isEmpty()) nextIdx = accountQueue.remove(0);
+        }
+        if (nextIdx >= 0) {
             /* ไอดีต่อไปในคิวต้องพยายามกรอกรหัสเสมอ (แม้เปิดด้วยโหมดเปิดเองมาก่อน)
              * ไม่งั้นจะติดหน้า "กำลังเตรียมเซสชัน..." โดยไม่ไปรหัสต่อไป */
             openAccountInWebView(nextIdx, currentCleanSession, true);
@@ -1055,6 +1146,7 @@ public class MainActivity extends Activity {
 
     /* ---------- เช็ค cookie ว่าตรงกับชื่อในชีตไหม ---------- */
     private void startCookieCheck(int[] idxs) {
+        if (destroyed) return;
         final int total = NativeBridge.getAccountCount();
         final List<Integer> list = new ArrayList<>();
         if (idxs != null && idxs.length > 0) {
@@ -1070,20 +1162,36 @@ public class MainActivity extends Activity {
         }
         notifyDashboard("กำลังเช็ค cookie " + list.size() + " ไอดี...");
 
-        final ExecutorService pool = Executors.newFixedThreadPool(5);
+        final ExecutorService pool;
+        synchronized (cookieExecLock) {
+            if (destroyed) return;
+            ExecutorService old = cookieCheckExecutor;
+            if (old != null && !old.isShutdown()) old.shutdownNow();
+            pool = Executors.newFixedThreadPool(5);
+            cookieCheckExecutor = pool;
+        }
         final AtomicInteger left = new AtomicInteger(list.size());
         for (final int idx : list) {
-            pool.submit(() -> {
-                try {
-                    checkOneCookie(idx);
-                } catch (Throwable ignored) {
-                } finally {
-                    if (left.decrementAndGet() == 0) {
-                        pool.shutdown();
-                        notifyDashboard("เช็ค cookie เสร็จแล้ว " + list.size() + " ไอดี");
+            try {
+                pool.submit(() -> {
+                    try {
+                        checkOneCookie(idx);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (left.decrementAndGet() == 0) {
+                            pool.shutdown();
+                            runOnUiThread(() -> {
+                                /* ถ้ามีเช็คชุดใหม่แทนที่ไปแล้ว อย่าขึ้นข้อความของชุดเก่า */
+                                if (!destroyed && cookieCheckExecutor == pool) {
+                                    notifyDashboard("เช็ค cookie เสร็จแล้ว " + list.size() + " ไอดี");
+                                }
+                            });
+                        }
                     }
-                }
-            });
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                break;   /* onDestroy()/ชุดใหม่ปิด pool ไปแล้ว */
+            }
         }
     }
 
@@ -1109,12 +1217,12 @@ public class MainActivity extends Activity {
             conn.setReadTimeout(15000);
             code = conn.getResponseCode();
             if (code == 200) {
-                InputStream in = conn.getInputStream();
                 ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-                in.close();
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                }
                 JSONObject jo = new JSONObject(bo.toString("UTF-8"));
                 name = jo.optString("name", "");
             }
@@ -1165,8 +1273,10 @@ public class MainActivity extends Activity {
         } else {
             notifyDashboard("ลองใหม่ (โหมดเปิดเอง)...");
             clearBrowserSession(() -> {
-                robloxWebView.loadUrl("https://www.roblox.com/login");
-                mainHandler.postDelayed(liveInspectorRunnable, 1500);
+                if (robloxWebView != null && !destroyed) {
+                    robloxWebView.loadUrl("https://www.roblox.com/login");
+                }
+                scheduleInspector(1500);
             });
         }
     }
@@ -1207,13 +1317,15 @@ public class MainActivity extends Activity {
         browserStatusBadge.setTextColor(Color.parseColor("#ffcc44"));
         notifyDashboard("↻ รีทิ้งลองใหม่ (" + label + ") ครั้งที่ " + autoRetryCount + "/3");
         clearBrowserSession(() -> {
-            if (!browserOpen || token != openToken || activeAccountIdx < 0) return;
+            if (destroyed || !browserOpen || token != openToken || activeAccountIdx < 0
+                    || robloxWebView == null) return;
             robloxWebView.loadUrl("about:blank");
             mainHandler.postDelayed(() -> {
-                if (!browserOpen || token != openToken || activeAccountIdx < 0) return;
+                if (destroyed || !browserOpen || token != openToken || activeAccountIdx < 0
+                        || robloxWebView == null) return;
                 autoFillPending = true;
                 robloxWebView.loadUrl("https://www.roblox.com/login");
-                mainHandler.postDelayed(liveInspectorRunnable, 1200);
+                scheduleInspector(1200);
             }, 180);
         });
     }
@@ -1236,31 +1348,36 @@ public class MainActivity extends Activity {
         }
         if (autoHoldBot != null) autoHoldBot.stopWatchdog();
         grabCookieInternal();
-        accountQueue.clear();
-        browserOpen = false;
+        synchronized (accountQueue) {
+            accountQueue.clear();
+        }
+        synchronized (sessionStateLock) {
+            browserOpen = false;
+            openToken++;
+        }
         autoFillPending = false;
         autoCheckMode = false;
         autoAdvanceMode = false;
         cancelScheduledAdvance();
-        openToken++;
         mainHandler.removeCallbacks(liveInspectorRunnable);
         robloxWebView.loadUrl("about:blank");
         browserContainer.setVisibility(View.GONE);
         notifyDashboard(null);
     }
 
+    /** ใช้ JSONObject.quote แทนการ escape เอง — กัน \n, \u2028, quote และอักขระควบคุมแตก JS */
+    private static String jsLiteral(String s) {
+        return JSONObject.quote(s == null ? "" : s)
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029");
+    }
+
     private void notifyDashboard(String msg) {
         runOnUiThread(() -> {
-            if (msg == null) {
-                dashWebView.evaluateJavascript(
-                        "if(window.onNativeCookieUpdate) window.onNativeCookieUpdate('');",
-                        null);
-            } else {
-                String safe = msg.replace("\\", "\\\\").replace("'", "\\'");
-                dashWebView.evaluateJavascript(
-                        "if(window.onNativeCookieUpdate) window.onNativeCookieUpdate('" + safe + "');",
-                        null);
-            }
+            if (destroyed || dashWebView == null) return;
+            String js = "if(window.onNativeCookieUpdate) window.onNativeCookieUpdate("
+                    + jsLiteral(msg) + ");";
+            dashWebView.evaluateJavascript(js, null);
         });
     }
 
@@ -1810,7 +1927,7 @@ public class MainActivity extends Activity {
 
     /** ผลจาก file picker: เพิ่มทุกไฟล์ภาพที่เลือกเป็นต้นแบบกด/ปล่อย */
     private void handleBotTemplateResult(int resultCode, Intent data) {
-        if (resultCode != Activity.RESULT_OK || data == null) return;
+        if (destroyed || resultCode != Activity.RESULT_OK || data == null) return;
         java.util.List<Uri> uris = new java.util.ArrayList<>();
         ClipData clip = data.getClipData();
         if (clip != null) {
@@ -1819,26 +1936,38 @@ public class MainActivity extends Activity {
             uris.add(data.getData());
         }
         final boolean release = pendingTemplateRelease;
-        int ok = 0;
-        for (Uri u : uris) {
-            if (addTemplateFile(u, release)) ok++;
+        final int total = uris.size();
+        /* decode bitmap + แปลง RGBA อาจหนักมาก — ทำบน worker อย่าให้ UI ค้าง */
+        try {
+            botDecodeExecutor.execute(() -> {
+                int ok = 0;
+                for (Uri u : uris) {
+                    if (destroyed) return;
+                    if (addTemplateFile(u, release)) ok++;
+                }
+                final int done = ok;
+                runOnUiThread(() -> {
+                    if (destroyed) return;
+                    notifyBot("📂 นำเข้าต้นแบบ" + (release ? "ปล่อย" : "กด") + "จากไฟล์ "
+                            + done + "/" + total + " ไฟล์", done > 0 ? "#27ae60" : "#c0392b", true);
+                    try {
+                        JSONObject j = new JSONObject();
+                        j.put("ok", done).put("total", total).put("release", release);
+                        if (dashWebView != null) {
+                            dashWebView.evaluateJavascript(
+                                    "if(window.onBotFilesAdded) window.onBotFilesAdded(" + j.toString() + ");",
+                                    null);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                });
+            });
+        } catch (Exception ignored) {
         }
-        final int total = uris.size(), done = ok;
-        notifyBot("📂 นำเข้าต้นแบบ" + (release ? "ปล่อย" : "กด") + "จากไฟล์ "
-                + done + "/" + total + " ไฟล์", done > 0 ? "#27ae60" : "#c0392b", true);
-        runOnUiThread(() -> {
-            try {
-                JSONObject j = new JSONObject();
-                j.put("ok", done).put("total", total).put("release", release);
-                dashWebView.evaluateJavascript(
-                        "if(window.onBotFilesAdded) window.onBotFilesAdded(" + j.toString() + ");", null);
-            } catch (Exception ignored) {
-            }
-        });
     }
 
     private boolean addTemplateFile(Uri uri, boolean release) {
-        if (autoHoldBot == null) return false;
+        if (destroyed || autoHoldBot == null) return false;
         Bitmap bm = null;
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             if (in == null) return false;
@@ -1856,6 +1985,7 @@ public class MainActivity extends Activity {
     /** ส่งสถานะบอทไปยังหน้า dashboard.html */
     private void notifyBot(String text, String color, boolean force) {
         runOnUiThread(() -> {
+            if (destroyed) return;
             try {
                 JSONObject j = new JSONObject();
                 j.put("text", text == null ? "" : text);
@@ -1888,23 +2018,81 @@ public class MainActivity extends Activity {
                         }
                     });
                 }
-                dashWebView.evaluateJavascript(
-                        "if(window.onBotUpdate) window.onBotUpdate(" + j.toString() + ");", null);
+                if (dashWebView != null) {
+                    dashWebView.evaluateJavascript(
+                            "if(window.onBotUpdate) window.onBotUpdate(" + j.toString() + ");", null);
+                }
             } catch (Exception ignored) {
             }
         });
     }
 
     @Override
+    protected void onPause() {
+        /* หน้าจอ/offscreen อย่าให้ inspector ยิง evaluateJavascript ซ้ำ ๆ */
+        mainHandler.removeCallbacks(liveInspectorRunnable);
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!destroyed && browserOpen) scheduleInspector(2200);
+    }
+
+    @Override
     protected void onDestroy() {
+        synchronized (sessionStateLock) {
+            destroyed = true;
+            browserOpen = false;
+            openToken++;   /* กัน classify/cookie task ที่ค้างอยู่เขียน DB ต่อ */
+        }
         autoConnectStop.set(true);
-        if (autoHoldBot != null) autoHoldBot.stop();
+        mainHandler.removeCallbacksAndMessages(null);
+        synchronized (cookieExecLock) {
+            if (cookieCheckExecutor != null) {
+                cookieCheckExecutor.shutdownNow();
+                cookieCheckExecutor = null;
+            }
+        }
+        classifyExecutor.shutdownNow();
+        botDecodeExecutor.shutdownNow();
+        if (autoHoldBot != null) {
+            autoHoldBot.shutdown();
+            autoHoldBot.setCallback(null);   /* กันค้าง reference ของ Activity */
+        }
+        try {
+            if (robloxWebView != null) {
+                ViewGroup par = (ViewGroup) robloxWebView.getParent();
+                if (par != null) par.removeView(robloxWebView);
+                robloxWebView.destroy();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (dashWebView != null) {
+                ViewGroup par = (ViewGroup) dashWebView.getParent();
+                if (par != null) par.removeView(dashWebView);
+                dashWebView.destroy();
+            }
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
     }
 
     @Override
     public void onBackPressed() {
-        if (browserContainer.getVisibility() == View.VISIBLE) {
+        if (browserContainer != null && browserContainer.getVisibility() == View.VISIBLE) {
+            /* ถ้าบอทกำลังกดค้างอยู่ ห้าม goBack — จะหลุดเฟรมแล้วบอทกดผิดหน้า */
+            if (autoHoldBot != null && autoHoldBot.isRunning()) {
+                autoHoldBot.stop();
+                notifyBot("⏹ หยุดบอทก่อนย้อนกลับ", "#7f8c8d", true);
+                return;
+            }
+            if (robloxWebView == null) {
+                super.onBackPressed();
+                return;
+            }
             if (robloxWebView.canGoBack()) {
                 robloxWebView.goBack();
             } else {

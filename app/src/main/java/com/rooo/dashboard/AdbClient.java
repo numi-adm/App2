@@ -34,7 +34,7 @@ final class AdbClient {
     private final String host;
     private final int port;
     private final int timeoutMs;
-    private Socket socket;
+    private volatile Socket socket;
     private DataInputStream in;
     private DataOutputStream out;
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -115,9 +115,14 @@ final class AdbClient {
         while (true) {
             Packet p = read();
             if (p.cmd == A_WRTE) {
-                if (bos.size() + p.data.length <= maxBytes) {
-                    bos.write(p.data, 0, p.data.length);
+                boolean overflow = (long) bos.size() + p.data.length > maxBytes;
+                if (overflow) {
+                    /* อย่า ACK แล้วทิ้งข้อมูลค้างใน socket — ปิด connection ก่อน throw */
+                    send(A_CLSE, LOCAL_ID, p.arg0, new byte[0]);
+                    close();
+                    throw new IOException("ADB stream ใหญ่เกินกำหนด (" + maxBytes + " bytes)");
                 }
+                bos.write(p.data, 0, p.data.length);
                 send(A_OKAY, LOCAL_ID, p.arg0, new byte[0]);   // arg0 ของฝ่ายตรงข้าม = remote id ของเรา
             } else if (p.cmd == A_CLSE) {
                 break;
@@ -163,21 +168,20 @@ final class AdbClient {
         return new Packet(cmd, arg0, arg1, data);
     }
 
+    /* ต้องไม่ synchronized — read()/readStream() ถือ lock นี้ขณะบล็อก socket อยู่ */
     void close() {
         if (closed.getAndSet(true)) return;
         try {
-            if (socket != null && !socket.isClosed()) {
-                socket.close();
-            }
+            Socket s = socket;
+            if (s != null && !s.isClosed()) s.close();
         } catch (IOException ignored) {
         }
-        socket = null;
-        in = null;
-        out = null;
+        /* อย่า set in/out = null ตอน read ค้าง — จะได้ SocketException แทน NPE */
     }
 
     boolean isConnected() {
-        return socket != null && !socket.isClosed() && !closed.get();
+        Socket s = socket;
+        return s != null && !s.isClosed() && !closed.get();
     }
 
     private static final class Packet {

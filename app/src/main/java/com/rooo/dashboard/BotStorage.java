@@ -8,11 +8,13 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -260,18 +262,22 @@ final class BotStorage {
             String text = time + "  " + line + "\n";
             FileOutputStream fos = new FileOutputStream(logFile, true);
             try {
-                fos.write(text.getBytes("UTF-8"));
+                fos.write(text.getBytes(StandardCharsets.UTF_8));
             } finally {
                 fos.close();
             }
             if (logFile.length() > LOG_LIMIT) {
-                String all = readText(logFile);
-                int cut = all.length() / 2;
-                int nl = all.indexOf('\n', cut);
-                if (nl > 0) {
+                /* หมุนตาม byte ไม่ใช่ character — อักษร/emoji ทำให้ตัดครึ่ง UTF-8 ไม่ได้ */
+                byte[] all = readBytes(logFile);
+                int cut = all.length / 2;
+                int nl = -1;
+                for (int i = cut; i < all.length; i++) {
+                    if (all[i] == '\n') { nl = i; break; }
+                }
+                if (nl >= 0) {
                     FileOutputStream f2 = new FileOutputStream(logFile, false);
                     try {
-                        f2.write(all.substring(nl + 1).getBytes("UTF-8"));
+                        f2.write(all, nl + 1, all.length - nl - 1);
                     } finally {
                         f2.close();
                     }
@@ -307,7 +313,7 @@ final class BotStorage {
     private static void writeText(File f, String s) throws IOException {
         FileOutputStream fos = new FileOutputStream(f, false);
         try {
-            fos.write(s.getBytes("UTF-8"));
+            fos.write(s.getBytes(StandardCharsets.UTF_8));
         } finally {
             fos.close();
         }
@@ -315,13 +321,27 @@ final class BotStorage {
 
     private static String readText(File f) throws IOException {
         StringBuilder sb = new StringBuilder();
-        BufferedReader br = new BufferedReader(new FileReader(f));
+        InputStreamReader br = new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8);
         try {
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            char[] buf = new char[4096];
+            int n;
+            while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
         } finally {
             br.close();
         }
         return sb.toString();
+    }
+
+    private static byte[] readBytes(File f) throws IOException {
+        FileInputStream in = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
     }
 }

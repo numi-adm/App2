@@ -15,7 +15,9 @@ import java.util.List;
 import java.util.Random;
 import java.util.Locale;
 import java.util.regex.Pattern;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * AutoHoldBot — พอร์ตระบบ FFFFFF/bot.py มาเป็นฟีเจอร์ในแอป Android (ปรับแต่งสำหรับ MuMu)
@@ -54,17 +56,22 @@ final class AutoHoldBot {
     }
 
     private static final String TAG = "AutoHoldBot";
-    private final Callback cb;
+    private volatile Callback cb;
     private final BotStorage storage;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Random rnd = new Random();
-    private final List<Tpl> templates = new ArrayList<>();
-    private final List<Tpl> releaseTemplates = new ArrayList<>();
+    /* UI/JNI threads can add/clear templates while the worker scans them. */
+    private final List<Tpl> templates = new CopyOnWriteArrayList<>();
+    private final List<Tpl> releaseTemplates = new CopyOnWriteArrayList<>();
     private final Object holdLock = new Object();
+    private final Object lifecycleLock = new Object();
+    private final Object startLock = new Object();
 
     private volatile boolean stopFlag = false;
-    private Thread worker;
-    private Thread drifter;
+    private volatile boolean shutdown = false;
+    private final AtomicInteger runId = new AtomicInteger(0);
+    private volatile Thread worker;
+    private volatile Thread drifter;
     private final AtomicBoolean drifterStop = new AtomicBoolean(false);
     private AdbClient adb;
     private CaptureProvider captureProvider;
@@ -77,10 +84,11 @@ final class AutoHoldBot {
     private int port = 16384;
     private int sdk = 30;
     private String holdMode = "idle";
+    private int holdRunId = -1;   /* guarded by holdLock */
     private int pressX = 0, pressY = 0;
     private int[] targetRect = null;
     /* พิกัดกดที่ผู้ใช้กำหนดเอง (โหมด "coords") — ใช้แทนจุดกลางกรอบ template */
-    private final List<int[]> tapPoints = new ArrayList<>();
+    private final List<int[]> tapPoints = new CopyOnWriteArrayList<>();
     private String tapMode = "template";
     private int tapCursor = 0;
     private int holdMs = 1200;
@@ -89,6 +97,7 @@ final class AutoHoldBot {
     private boolean watchdogEnabled = true;
     private int watchdogSec = 2;
     private final AtomicBoolean watchdogOn = new AtomicBoolean(false);
+    private final AtomicInteger watchdogId = new AtomicInteger(0);
     private Thread watchdogThread;
     private JSONObject watchdogCfg;
 
@@ -111,6 +120,9 @@ final class AutoHoldBot {
     private String lastText = "พร้อมทำงาน";
     private long lastEmit = 0;
     private String lastEmitText = "";
+    /* appendLog เป็น disk I/O ทุกบรรทัด — รวมเป็นชุดก่อนเขียนจึงไม่กระตุกทุก tick */
+    private final StringBuilder pendingLog = new StringBuilder();
+    private long lastLogAppend = 0L;
 
     AutoHoldBot(Callback cb, BotStorage storage) {
         this.cb = cb;
@@ -149,6 +161,26 @@ final class AutoHoldBot {
 
     void setTextProvider(TextProvider p) {
         textProvider = p;
+    }
+
+    /** กันไม่ให้บอทถือ reference ของ Activity หลัง onDestroy() */
+    void setCallback(Callback c) {
+        cb = c;
+    }
+
+    /** ปิดทุกเธรด/การเชื่อมต่อก่อน Activity หาย */
+    void shutdown() {
+        shutdown = true;   /* กัน worker เก่าสั่ง startWatchdog ตามหลัง stopWatchdog() */
+        stop();
+        flushLog();
+        stopWatchdog();
+        if (adb != null) {
+            adb.close();
+            adb = null;
+        }
+        captureProvider = null;
+        touchProvider = null;
+        textProvider = null;
     }
 
     /** เขียนข้อความลง log ของบอท (ให้ฝั่งแอปรายงานเหตุ เช่น แคปภาพไม่สำเร็จ) */
@@ -266,8 +298,45 @@ final class AutoHoldBot {
     // ตั้งค่า / เริ่ม / หยุด
     // ------------------------------------------------------------------
     void start(JSONObject config) {
-        if (running.get()) return;
+        /* connect()/join() อาจนาน — กัน start() สองรอบแซงกันแก้ cfg/socket */
+        synchronized (startLock) {
+            startLocked(config);
+        }
+    }
+
+    private void startLocked(JSONObject config) {
+        final int myRunId;
+        /* จอง run ทันที — กัน worker เก่า (finally) มาปิด running ของรอบใหม่ */
+        synchronized (lifecycleLock) {
+            if (running.get()) return;
+            myRunId = runId.incrementAndGet();
+            running.set(true);
+            stopFlag = true;   /* กัน worker เก่ากด/สแกนระหว่างเตรียมรอบใหม่ */
+        }
+        /* กันกรณี stop→start เร็ว ๆ แล้ว worker เก่ายังหลับอยู่แล้วตื่นมาอีกครั้ง */
+        Thread old;
+        synchronized (lifecycleLock) {
+            old = worker;
+        }
+        if (old != null && old.isAlive() && old != Thread.currentThread()) {
+            old.interrupt();
+            try {
+                old.join(1500L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (old.isAlive()) {
+                abortStart(myRunId);
+                emit("⏳ บอทรอบเก่ายังไม่หยุดสนิท — ลองเปิดใหม่อีกครั้ง", "#e67e22", true);
+                return;
+            }
+        }
+        synchronized (lifecycleLock) {
+            /* หลัง worker เก่าแน่แล้วค่อยปิด watchdog — ไม่งั้นมันอาจสปอุนใหม่ตามหลัง */
+            if (runId.get() != myRunId || !running.get()) return;
+        }
         stopWatchdog();   // เปิดบอทแล้วไม่ต้องให้ watchdog แย่งดึงภาพ
+
         cfg = config != null ? config : new JSONObject();
         /* บังคับโหมดข้อความเสมอ — กัน config เก่า (template/color) ทำให้โชว์ log สแกนภาพ */
         try { cfg.put("mode", "text"); } catch (Exception ignored) {}
@@ -281,6 +350,7 @@ final class AutoHoldBot {
         if ("webview".equals(controlMode)) {
             if (touchProvider == null || textProvider == null) {
                 emit("❌ โหมด WebView ยังไม่พร้อม — เปิดแผง browser/game ในแอปก่อน", "#c0392b", true);
+                abortStart(myRunId);
                 return;
             }
             /* ไม่ต้องจับภาพ/สแกนต้นแบบแล้ว — ใช้ข้อความในหน้าเว็บอย่างเดียว */
@@ -289,59 +359,111 @@ final class AutoHoldBot {
             String h = optString(cfg, "host", host);
             int p = optInt(cfg, "port", port);
             if (!isConnected() || !h.equals(host) || p != port) {
-                if (!connect(h, p)) return;
+                if (!connect(h, p)) {
+                    abortStart(myRunId);
+                    return;
+                }
             }
         }
-        stopFlag = false;
-        running.set(true);
+        synchronized (lifecycleLock) {
+            /* ระหว่าง connect อาจมี stop() หรือ start() รอบใหม่แซง — อย่าร resurrect */
+            if (runId.get() != myRunId || !running.get()) return;
+            stopFlag = false;
+        }
         frames = 0;
         captures = 0;
         presses = 0;
+        Thread fresh = new Thread(() -> loop(myRunId), "auto-hold-worker");
+        fresh.setDaemon(true);
+        synchronized (lifecycleLock) {
+            /* stop() อาจแซงช่วง connect — อย่าเริ่ม worker ที่ถูกยกเลิกไปแล้ว */
+            if (runId.get() != myRunId || !running.get()) return;
+            worker = fresh;
+            fresh.start();
+        }
         emit("▶ เริ่มบอท — หา '" + optString(cfg, "textNeedle", "") + "' ["
                 + optString(cfg, "textMatch", "contains") + "] · พิกัดกด "
                 + tapPoints.size() + " จุด", "#3498db", true);
-        worker = new Thread(this::loop, "auto-hold-worker");
-        worker.setDaemon(true);
-        worker.start();
+    }
+
+    private void abortStart(int id) {
+        synchronized (lifecycleLock) {
+            if (runId.get() == id) running.set(false);
+        }
     }
 
     void stop() {
-        if (!running.get()) return;
-        stopFlag = true;
+        final int id;
+        final boolean wasRunning;
+        synchronized (lifecycleLock) {
+            id = runId.get();          /* ต้องจับก่อน start() ใหม่เพิ่ม runId */
+            stopFlag = true;
+            wasRunning = running.getAndSet(false);
+        }
         drifterStop.set(true);
-        running.set(false);
-        emit("⏹ หยุดการทำงาน", "#7f8c8d", true);
-        releaseTouch(pressX, pressY);
+        Thread w;
+        synchronized (lifecycleLock) {
+            w = worker;
+        }
+        if (w != null && w != Thread.currentThread()) w.interrupt();
+        if (wasRunning) emit("⏹ หยุดการทำงาน", "#7f8c8d", true);
+        /* stop() เรียกจาก UI ได้ — อย่าให้ ADB UP/flushLog บน main thread */
+        Thread rel = new Thread(() -> {
+            releaseTouch(id);   /* ห้าม UP ทับ DOWN ของรอบที่เริ่มใหม่แล้ว */
+            flushLog();
+        }, "bot-release");
+        rel.setDaemon(true);
+        rel.start();
     }
 
     // ------------------------------------------------------------------
     // Watchdog: ตอนปิดอยู่ให้คอยอ่านข้อความในหน้าเว็บ แล้วเปิดบอทเองเมื่อเจอ
     // ------------------------------------------------------------------
     void startWatchdog(JSONObject config) {
-        watchdogCfg = config != null ? config : (cfg != null ? cfg : new JSONObject());
+        /* อย่าแชร์ JSONObject กับ cfg แล้ว put("mode","text") ทับโหมดรูปของบอท */
+        try {
+            watchdogCfg = new JSONObject((config != null ? config : cfg != null ? cfg : new JSONObject()).toString());
+        } catch (Exception e) {
+            watchdogCfg = new JSONObject();
+        }
         try { watchdogCfg.put("mode", "text"); } catch (Exception ignored) {}
         watchdogEnabled = watchdogCfg.optBoolean("watchdogEnabled", true);
         watchdogSec = clamp(watchdogCfg.optInt("watchdogSec", 2), 1, 60);
-        if (!watchdogEnabled || running.get() || watchdogOn.get()) return;
-        watchdogOn.set(true);
-        watchdogThread = new Thread(this::watchdogLoop, "bot-watchdog");
+        final int myWatchdogId;
+        synchronized (lifecycleLock) {
+            /* worker เก่าอาจเรียกมาหลัง start()/shutdown() ไปแล้ว — ห้ามสปอุน watchdog ซ้ำ */
+            if (shutdown || !watchdogEnabled || running.get()) return;
+            if (!watchdogOn.compareAndSet(false, true)) return;
+            myWatchdogId = watchdogId.incrementAndGet();
+        }
+        watchdogThread = new Thread(() -> watchdogLoop(myWatchdogId), "bot-watchdog");
         watchdogThread.setDaemon(true);
         watchdogThread.start();
     }
 
     void stopWatchdog() {
         watchdogOn.set(false);
+        watchdogId.incrementAndGet();
+        Thread t = watchdogThread;
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try {
+                t.join(200L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
-    private void watchdogLoop() {
+    private void watchdogLoop(int id) {
         long period = Math.max(1000L, watchdogSec * 1000L);
-        while (watchdogOn.get() && !running.get()) {
+        while (watchdogOn.get() && !running.get() && watchdogId.get() == id) {
             try {
                 Thread.sleep(period);
             } catch (InterruptedException e) {
                 break;
             }
-            if (!watchdogOn.get() || running.get()) continue;
+            if (!watchdogOn.get() || running.get() || watchdogId.get() != id) continue;
             JSONObject c = watchdogCfg != null ? watchdogCfg : cfg;
             if (c == null) continue;
             cfg = c;                                   // findTarget/textFound ใช้ค่าจาก cfg
@@ -838,7 +960,12 @@ final class AutoHoldBot {
     // ------------------------------------------------------------------
     // ลูปหลัก (เหมือน BotEngine._run ใน bot.py)
     // ------------------------------------------------------------------
-    private void loop() {
+    /** worker เก่าที่ถูก interrupt ต้องไม่รอดไปกดซ้ำตอน run ใหม่เริ่มแล้ว */
+    private boolean active(int id) {
+        return running.get() && !stopFlag && runId.get() == id;
+    }
+
+    private void loop(int id) {
         int holdScanMin = clamp(optInt(cfg, "holdScanMin", 80), 30, 800);
         int holdScanMax = Math.max(holdScanMin, clamp(optInt(cfg, "holdScanMax", 200), 50, 1000));
         int reactMin = clamp(optInt(cfg, "reactMin", 120), 0, 3000);
@@ -850,7 +977,7 @@ final class AutoHoldBot {
         int fails = 0;
 
         try {
-            while (running.get() && !stopFlag) {
+            while (active(id)) {
                 boolean txt = textMode();
                 Frame img = txt ? null : capture();
                 if (!txt && img == null) {
@@ -861,7 +988,7 @@ final class AutoHoldBot {
                             ? "เปิดแผง browser/game ให้มองเห็นอยู่ไหม?" : "จอ MuMu/ADB ยังเปิดอยู่ไหม?";
                     String detail = (why == null || why.isEmpty()) ? hint : (why + " — " + hint);
                     if (fails == 1) emit("⚠️ ดึงภาพไม่ได้ — " + detail, "#e67e22", true);
-                    else if (fails == 3) reconnect();
+                    else if (fails == 3) reconnect(id);
                     /* ไม่สแปม log ทุกวินาที — เตือนซ้ำทุก ~30 วิ พร้อมเหตุผลล่าสุด */
                     else if (fails % 30 == 0) {
                         emit("⚠️ ยังดึงภาพไม่ได้ (" + fails + " ครั้ง) — " + detail, "#c0392b", true);
@@ -909,13 +1036,15 @@ final class AutoHoldBot {
                 int x, y;
                 int[] pressRect = rect;
                 /* โหมดข้อความ: กดตามพิกัดที่จับไว้เสมอ (ข้อความเป็นแค่ตัวบอกว่าถึงเวลากด) */
-                boolean useCoords = (txt || "coords".equals(tapMode)) && hasTapPoints();
+                /* snapshot เดียว — กัน clear() แซงระหว่าง hasTapPoints() กับ get() */
+                final List<int[]> points;
+                synchronized (tapPoints) {
+                    points = new ArrayList<>(tapPoints);
+                }
+                boolean useCoords = (txt || "coords".equals(tapMode)) && !points.isEmpty();
                 if (useCoords) {
-                    int[] p;
-                    synchronized (tapPoints) {
-                        p = tapPoints.get(tapCursor % tapPoints.size());
-                        tapCursor++;
-                    }
+                    int[] p = points.get(tapCursor % points.size());
+                    tapCursor++;
                     x = p[0];
                     y = p[1];
                     pressRect = new int[]{x, y, x, y};  // กัน jitter ดึงนิ้วออกจากพิกัดที่กำหนด
@@ -923,7 +1052,7 @@ final class AutoHoldBot {
                     x = pickX(rect);
                     y = pickY(rect);
                 }
-                if (!pressTouch(x, y, pressRect)) {
+                if (!pressTouch(id, x, y, pressRect)) {
                     String hint = "webview".equals(controlMode)
                             ? "ตรวจสอบ WebView/การส่งทัชในแอป" : "ตรวจสอบ ADB/SDK";
                     emit("❌ กดนิ้วไม่สำเร็จ — " + hint, "#c0392b", true);
@@ -941,7 +1070,7 @@ final class AutoHoldBot {
                 int miss = 0, confirm = 0;
                 frames++;
 
-                while (running.get() && !stopFlag) {
+                while (active(id)) {
                     sleep(holdScanMin + rnd.nextInt(Math.max(1, holdScanMax - holdScanMin + 1)));
                     double elapsed = (System.currentTimeMillis() - t0) / 1000.0;
                     if (maxHold > 0 && elapsed > maxHold) {
@@ -1053,53 +1182,73 @@ final class AutoHoldBot {
                     emit("⚠️ ภาพหลุดระหว่างกดค้าง — ปล่อยนิ้วเพื่อความปลอดภัย", "#c0392b", true);
                 }
 
-                releaseTouch(x, y);
+                releaseTouch(id);
                 presses++;
                 /* ชาร์จเต็ม (หรือกดตามพิกัดครบตาม ms ที่กำหนด) → ปิดบอททันที
                  * เวลาเปิดเซสชันใหม่ MainActivity จะเริ่มบอทให้เองอีกครั้ง */
                 /* โหมดข้อความ: ทุกครั้งที่ปล่อยนิ้ว (ข้อความหาย) ปิดบอททันทีเสมอ */
                 boolean finished = txt || "charged".equals(reason)
                         || (useCoords && releaseTemplates.isEmpty() && "timeout".equals(reason));
+                boolean goWatchdog = false;
                 if (finished && (txt || stopAfterCharge)) {
-                    emit((txt ? "✅ ข้อความหาย — ปิดบอทอัตโนมัติ"
-                              : "✅ ชาร์จเต็ม — ปิดบอทอัตโนมัติ")
-                            + " (เปิดเซสชันใหม่จะเริ่มให้เอง)", "#27ae60", true);
-                    stopFlag = true;
-                    running.set(false);
-                    startWatchdog(cfg);   // รอจนข้อความ/ต้นแบบกลับมา → เปิดบอทเองอีกครั้ง
+                    synchronized (lifecycleLock) {
+                        /* stop()/start() อาจแซงตอนปล่อยนิ้ว — ห้ามปิดรอบใหม่ */
+                        goWatchdog = (runId.get() == id && running.get() && !stopFlag);
+                        if (goWatchdog) {
+                            stopFlag = true;
+                            running.set(false);
+                        }
+                    }
+                    if (goWatchdog) {
+                        emit((txt ? "✅ ข้อความหาย — ปิดบอทอัตโนมัติ"
+                                  : "✅ ชาร์จเต็ม — ปิดบอทอัตโนมัติ")
+                                + " (เปิดเซสชันใหม่จะเริ่มให้เอง)", "#27ae60", true);
+                        startWatchdog(cfg);   // รอจนข้อความ/ต้นแบบกลับมา → เปิดบอทเองอีกครั้ง
+                    }
                     break;
                 }
-                if (!running.get() || stopFlag) break;
+                if (!active(id)) break;
                 if ("lost".equals(reason)) {
-                    reconnect();
+                    reconnect(id);
                     sleep(500);
                     continue;
                 }
-                if (!releaseTemplates.isEmpty()) rearm(interval);
+                if (!releaseTemplates.isEmpty()) rearm(interval, id);
                 emit("✋ ปล่อยนิ้วเรียบร้อย! สแกนหาต่อ...", "#9b59b6", false);
                 sleep(500);
             }
         } catch (Exception e) {
-            emit("⚠️ ข้อผิดพลาด: " + shortErr(e), "#c0392b", true);
+            if (runId.get() == id) emit("⚠️ ข้อผิดพลาด: " + shortErr(e), "#c0392b", true);
         } finally {
-            releaseTouch(pressX, pressY);
-            running.set(false);
-            holdMode = "idle";
-            emit("⏹ หยุดการทำงาน (เรียบร้อย)", "#7f8c8d", true);
+            /* worker เก่าห้ามปล่อยนิ้ว/ปิด running ทับ DOWN ของ run ใหม่ */
+            boolean owner;
+            synchronized (lifecycleLock) {
+                owner = (runId.get() == id);
+                if (owner) running.set(false);
+            }
+            if (owner) {
+                releaseTouch(id);
+                synchronized (holdLock) {
+                    holdMode = "idle";
+                }
+                emit("⏹ หยุดการทำงาน (เรียบร้อย)", "#7f8c8d", true);
+            }
+            flushLog();
         }
     }
 
-    private void rearm(int interval) {
+    private void rearm(int interval, int id) {
         long t1 = System.currentTimeMillis();
-        while (running.get() && !stopFlag && System.currentTimeMillis() - t1 < 10000) {
+        while (active(id) && System.currentTimeMillis() - t1 < 10000) {
             Frame im = capture();
             if (im == null || findTarget(im) == null) break;
             sleep(interval);
         }
     }
 
-    private void reconnect() {
-        releaseTouch(pressX, pressY);
+    private void reconnect(int id) {
+        releaseTouch(id);
+        if (!active(id)) return;   /* ถูก stop/start แซง — อย่าไปแก้ socket ของรอบใหม่ */
         if ("webview".equals(controlMode)) {
             emit("↻ ตรวจสอบ WebView ใหม่... (เปิดแผง browser/game ไว้นะครับ)", "#e67e22", true);
             return;
@@ -1117,9 +1266,13 @@ final class AutoHoldBot {
     // ------------------------------------------------------------------
     /* MuMu 12 (SDK 32): `input motionevent` เป็น native เร็ว ~20ms — ใช้ทางเดียว
      * (ตัดโหมด swipe สำหรับ Android เก่า < 10 ที่ MuMu ไม่ต้องการออก) */
-    private boolean pressTouch(int x, int y, int[] rect) {
+    private boolean pressTouch(int id, int x, int y, int[] rect) {
         try {
             synchronized (holdLock) {
+                /* worker เก่าที่ join ไม่ทันห้ามมากดทับรอบใหม่ */
+                if (stopFlag || !running.get() || runId.get() != id) return false;
+                /* กัน DOWN ซ้ำถ้ามีนิ้วค้างอยู่ (เช่น stop→start เร็ว ๆ) */
+                if (holding || !"idle".equals(holdMode)) releaseTouch();
                 pressX = x;
                 pressY = y;
                 targetRect = rect;
@@ -1133,6 +1286,7 @@ final class AutoHoldBot {
                     holdMode = "motion";
                 }
                 holding = true;
+                holdRunId = id;
                 startDrifter(x, y);
             }
             return true;
@@ -1142,17 +1296,21 @@ final class AutoHoldBot {
         }
     }
 
+    /** เรียกจาก pressTouch() ขณะถือ holdLock อยู่แล้ว */
     private void startDrifter(final int x, final int y) {
         drifterStop.set(false);
         final double h = optDouble(cfg, "humanize", 0.7);
         if (h <= 0) return;
         final int r = (int) Math.round(4 * h);
         drifter = new Thread(() -> {
-            while (!drifterStop.get() && holding && running.get()) {
+            /* ต้องเป็น drifter ของรอบนี้เท่านั้น — เธรดเก่าที่หลับอยู่ห้ามส่ง MOVE แทนรอบใหม่ */
+            while (!drifterStop.get() && holding && running.get()
+                    && drifter == Thread.currentThread()) {
                 long wait = 70 + rnd.nextInt(230);
                 if (rnd.nextDouble() < 0.18) wait *= 2 + rnd.nextInt(2);
                 sleep(wait);
-                if (drifterStop.get() || !holding || !running.get()) break;
+                if (drifterStop.get() || !holding || !running.get()
+                        || drifter != Thread.currentThread()) break;
                 int dx = r > 0 ? rnd.nextInt(2 * r + 1) - r : 0;
                 int dy = r > 0 ? rnd.nextInt(2 * r + 1) - r : 0;
                 int nx = x + dx;
@@ -1163,8 +1321,9 @@ final class AutoHoldBot {
                 }
                 try {
                     synchronized (holdLock) {
-                        /* เช็ค holding ในล็อกอีกครั้ง — กัน MOVE แทรกหลัง UP ไปแล้ว */
-                        if (!holding) continue;
+                        /* เช็คในล็อกอีกครั้ง — กัน MOVE หลัง stop/UP/กดใหม่/รอบเก่า */
+                        if (!holding || !running.get() || runId.get() != holdRunId
+                                || drifter != Thread.currentThread()) continue;
                         if ("webview".equals(controlMode)) {
                             if (touchProvider != null) touchProvider.move(nx, ny);
                         } else if (adb != null && adb.isConnected()) {
@@ -1181,13 +1340,19 @@ final class AutoHoldBot {
 
     /** ปล่อยนิ้วทันที — ปลุกเธรด jitter ด้วย interrupt แล้วส่ง UP เลย
      * (เดิม join(1200) รอเธรดหลับให้จบก่อน ทำให้ชาร์จเต็มแล้วยังกดต่ออีก ~1 วิ) */
-    private void releaseTouch(int x, int y) {
-        drifterStop.set(true);
-        holding = false;
-        Thread d = drifter;
-        drifter = null;
-        if (d != null) d.interrupt();
+    /** @param id runId ที่ครองนิ้วอยู่ หรือ -1 เพื่อปล่อยโดยไม่สน run */
+    private void releaseTouch(int id) {
         synchronized (holdLock) {
+            /* bot-release ของรอบเก่าห้ามมาปล่อย DOWN ของรอบใหม่ */
+            if (id >= 0 && holdRunId != id) return;
+            drifterStop.set(true);
+            Thread d = drifter;
+            drifter = null;
+            if (d != null) d.interrupt();
+            holding = false;
+            int x = pressX, y = pressY;
+            /* stop() + loop finally + reconnect() อาจเรียกซ้ำ — ส่ง UP ได้ครั้งเดียวต่อการกด */
+            if (!"webview".equals(holdMode) && !"motion".equals(holdMode)) return;
             try {
                 if ("webview".equals(holdMode)) {
                     if (touchProvider != null) touchProvider.up(x, y);
@@ -1195,9 +1360,15 @@ final class AutoHoldBot {
                     adb.shell("input motionevent UP " + x + " " + y);
                 }
             } catch (Exception ignored) {
+            } finally {
+                /* UP ล้มเหลวก็ต้องถือว่าหมดนิ้ว — ไม่งั้นรอบต่อไปพยายาม UP ซ้ำเรื่อยๆ */
+                holdMode = "idle";
             }
-            holdMode = "idle";
         }
+    }
+
+    private void releaseTouch() {
+        releaseTouch(-1);
     }
 
     private Frame capture() {
@@ -1248,12 +1419,37 @@ final class AutoHoldBot {
         if (!force && text.equals(lastEmitText) && now - lastEmit < 1200) return;
         lastEmit = now;
         lastEmitText = text;
-        storage.appendLog(text);
-        if (cb != null) {
+        /* เดิม appendLog ทุกข้อความ → เปิด/ปิดไฟล์ทุก tick ของบอท */
+        synchronized (pendingLog) {
+            pendingLog.append(text).append('\n');
+            if (force || pendingLog.length() >= 4096 || now - lastLogAppend >= 2000) {
+                flushLogLocked();
+            }
+        }
+        Callback target = cb;   /* volatile + local — กัน onDestroy() แข่งแล้ว NPE */
+        if (target != null) {
             try {
-                cb.onStatus(text, color, force);
+                target.onStatus(text, color, force);
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    /** เรียกตอน force/stop/shutdown — ต้องถือ lock pendingLog อยู่แล้ว */
+    private void flushLogLocked() {
+        if (pendingLog.length() == 0) return;
+        String all = pendingLog.toString();
+        pendingLog.setLength(0);
+        String[] lines = all.split("\n");
+        for (String line : lines) {
+            if (!line.isEmpty()) storage.appendLog(line);
+        }
+        lastLogAppend = System.currentTimeMillis();
+    }
+
+    private void flushLog() {
+        synchronized (pendingLog) {
+            flushLogLocked();
         }
     }
 
