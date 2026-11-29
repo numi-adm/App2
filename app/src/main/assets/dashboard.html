@@ -177,6 +177,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
       <button class="sheet" onclick="botSaveCfgUI()">💾 บันทึกตั้งค่า</button>
       <button class="ghost" onclick="botLoadCfgUI()">📂 โหลดตั้งค่า</button>
       <button class="ghost" onclick="botShowLogUI()">📜 ดู log</button>
+      <button class="danger" onclick="botShowCrashUI()">💥 ดู crash</button>
       <button class="ghost" onclick="botClearLogUI()">🧹 ล้าง log</button>
     </div>
     <div style="width:100%;background:#202020;border:1px solid #3a3a3a;border-radius:8px;padding:8px;margin-top:4px">
@@ -1005,6 +1006,22 @@ async function botLoadCfgUI() {
   botTapModeChange();
   renderBotPoints();
   if (Object.keys(c).length) toast('โหลดตั้งค่าแล้ว');
+}
+
+function botShowCrashUI() {
+  let t = '';
+  try {
+    t = (window.NativeApp && window.NativeApp.botCrashLog)
+      ? window.NativeApp.botCrashLog() || '' : '';
+  } catch (e) { t = 'error: ' + e; }
+  const el = $('botLogView');
+  if (el) {
+    el.style.display = 'block';
+    el.textContent = t || '(ยังไม่มี crash)';
+    el.scrollTop = el.scrollHeight;
+  }
+  try { if (t && window.NativeApp && window.NativeApp.copyText) window.NativeApp.copyText(t); } catch (e) {}
+  toast(t ? 'คัดลอก stack trace แล้ว' : 'ยังไม่มี crash');
 }
 
 async function botShowLogUI() {

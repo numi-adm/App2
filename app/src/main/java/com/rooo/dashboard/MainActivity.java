@@ -304,9 +304,15 @@ public class MainActivity extends Activity {
                     + " (build " + pi.versionCode + ")", "#8ecbff");
         } catch (Exception ignored) {
         }
-        if (!readCrashText().isEmpty()) {
-            autoHoldBot.note("⚠️ พบ crash ล่าสุด — กด 📜 Log บนแถบ browser เพื่อคัดลอก stack trace",
-                    "#c0392b");
+        String crashAtStart = readCrashText();
+        if (!crashAtStart.isEmpty()) {
+            autoHoldBot.note("⚠️ พบ crash ล่าสุด — คัดลอก stack trace ใส่คลิปบอร์ดให้แล้ว", "#c0392b");
+            try {
+                ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cb != null) cb.setPrimaryClip(ClipData.newPlainText("rooo-crash", crashAtStart));
+                Toast.makeText(this, "คัดลอก stack trace แล้ว — วางมาให้ผมได้เลย", Toast.LENGTH_LONG).show();
+            } catch (Exception ignored) {
+            }
         }
 
         FrameLayout root = new FrameLayout(this);
@@ -2173,6 +2179,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String botLog() {
             return autoHoldBot.logTail();
+        }
+
+        @JavascriptInterface
+        public String botCrashLog() {
+            return readCrashText();
         }
 
         @JavascriptInterface
