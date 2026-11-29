@@ -397,6 +397,11 @@ public class MainActivity extends Activity {
         btnTestTap.setOnClickListener(v -> testWebTap(-1, -1));
         topBar.addView(btnTestTap);
 
+        // คัดลอกข้อความที่บอทดึงจากหน้าเว็บ (DOM/shadow/iframe) ใส่คลิปบอร์ด
+        Button btnCopyText = makeBarButton("📋 คัดลอก", "#2c6e8f");
+        btnCopyText.setOnClickListener(v -> copyExtractedTextFromBar());
+        topBar.addView(btnCopyText);
+
         Button btnCloseNext = makeBarButton("ปิด / ถัดไป ⏭", "#a02828");
         btnCloseNext.setOnClickListener(v -> closeAndOpenNextAccount());
         topBar.addView(btnCloseNext);
@@ -1480,6 +1485,38 @@ public class MainActivity extends Activity {
                 autoHoldBot.note("❌ ล้างพิกัดไม่ได้: " + e.getMessage(), "#c0392b");
             }
         }
+    }
+
+    /** ปุ่ม 📋 คัดลอกบนแถบ browser — ดึงข้อความจาก WebView แล้วใส่คลิปบอร์ด */
+    private void copyExtractedTextFromBar() {
+        if (robloxWebView == null || browserContainer == null
+                || browserContainer.getVisibility() != View.VISIBLE) {
+            Toast.makeText(this, "เปิดแผง browser/game ก่อนครับ", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            String t = readWebViewText();
+            final String text = t == null ? "" : t.trim();
+            runOnUiThread(() -> {
+                try {
+                    ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cb == null) {
+                        Toast.makeText(this, "ใช้คลิปบอร์ดไม่ได้", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    cb.setPrimaryClip(ClipData.newPlainText("rooo-webview-text", text));
+                    String msg = text.isEmpty()
+                            ? "ยังอ่านข้อความไม่ได้ — ดู diag ใน log บอท"
+                            : "คัดลอกข้อความ " + text.length() + " ตัวอักษรแล้ว";
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                    if (autoHoldBot != null) {
+                        autoHoldBot.note("📋 " + msg + " | " + lastTextDiag, "#8ecbff");
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(this, "คัดลอกไม่ได้: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "bot-copy-text").start();
     }
 
     private void syncBotPointsToDashboard() {
