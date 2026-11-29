@@ -448,8 +448,9 @@ public class MainActivity extends Activity {
         botBadge.setMaxLines(5);
         botBadge.setMaxHeight(dp(96));
         botBadge.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
-        botBadge.setVerticalScrollBarEnabled(true);
-        botBadge.setScrollbarFadingEnabled(false);
+        /* อย่าเปิด scrollbar — บน Android บางเครื่อง (MuMu) onDrawScrollBars แล้ว NPE
+         * ScrollBarDrawable.mutate() ได้ ให้เลื่อนอ่านด้วยนิ้วได้โดยไม่โชว์แถบแทน */
+        botBadge.setVerticalScrollBarEnabled(false);
         botBadge.setText("🤖 บอท: ปิดอยู่ — แตะบรรทัดนี้เพื่อเริ่ม/หยุด (กดค้าง = คัดลอก log)");
         botBadge.setBackgroundColor(Color.parseColor("#202a33"));
         botBadge.setPadding(dp(8), dp(5), dp(8), dp(5));
