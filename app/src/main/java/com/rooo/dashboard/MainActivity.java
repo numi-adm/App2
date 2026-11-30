@@ -160,7 +160,12 @@ public class MainActivity extends Activity {
     /* ดีบักโหมดข้อความ: บอกว่าอ่านจากหน้าไหน/ได้กี่ตัว/เจอ shadow หรือ iframe ข้ามโดเมน */
     private volatile String lastTextDiag = "";
     private volatile String lastTextUrl = "";
-    private int pixelCopyFails = 0;
+    /* MutationObserver ในหน้าเว็บส่งข้อความมาให้by bridge — ไม่ต้องถาม WebView ทุก tick */
+    private static final long BOT_TEXT_FRESH_MS = 600L;
+    private volatile String pushedBotText = "";
+    private volatile String pushedBotTextDiag = "";
+    private volatile String pushedBotTextUrl = "";
+    private volatile long pushedBotTextAt = 0L;
     private long pixelCopySkipUntil = 0L;
     private final AutoHoldBot.CaptureProvider webCaptureProvider = new AutoHoldBot.CaptureProvider() {
         @Override public AutoHoldBot.Frame capture() { return captureWebViewFrame(); }
@@ -175,25 +180,85 @@ public class MainActivity extends Activity {
 
     /** อ่านข้อความที่แสดงอยู่ในหน้าเว็บ (DOM) — ใช้กับโหมดบอท "ข้อความ" */
     private final AutoHoldBot.TextProvider webTextProvider = new AutoHoldBot.TextProvider() {
-        @Override public String visibleText() { return readWebViewText(); }
-        @Override public String diag() {
-            String d = lastTextDiag == null ? "" : lastTextDiag;
-            String u = lastTextUrl == null ? "" : lastTextUrl;
-            return d + (u.isEmpty() ? "" : " | url=" + u);
+        @Override public String visibleText() {
+            /* observer ส่งข้อความมาเรื่อย ๆ → ใช้ค่าในแคชก่อน ไม่ต้องรอ evaluateJavascript */
+            if (pushedBotTextAt > 0
+                    && System.currentTimeMillis() - pushedBotTextAt <= BOT_TEXT_FRESH_MS) {
+                lastTextDiag = pushedBotTextDiag;
+                lastTextUrl = pushedBotTextUrl;
+                return pushedBotText;
+            }
+            return readWebViewText();   // fallback สำหรับ canvas/WebGL หรือหน้าที่ไม่ mutate DOM
         }
+        @Override public String diag() { return currentBotTextDiag(); }
     };
 
-    /* ต้อง hook attachShadow ก่อนหน้าเว็บสร้าง modal — ไม่เช่นนั้น shadow แบบ closed จะเก็บคืนไม่ได้ */
+    /** ล้างค่าข้อความเก่าตอนเปลี่ยนหน้า/เซสชัน กันบอทอ่านข้อความของรอบก่อน */
+    private void resetBotTextCache() {
+        pushedBotText = "";
+        pushedBotTextDiag = "";
+        pushedBotTextUrl = "";
+        pushedBotTextAt = 0L;
+        lastTextDiag = "";
+        lastTextUrl = "";
+    }
+
+    /** ใช้ diag จาก observer ถ้ายังสด ไม่เช่นนั้นค่อยใช้ค่าที่อ่านแบบ pull */
+    private String currentBotTextDiag() {
+        String d, u;
+        if (pushedBotTextAt > 0 && System.currentTimeMillis() - pushedBotTextAt <= BOT_TEXT_FRESH_MS) {
+            d = pushedBotTextDiag == null ? "" : pushedBotTextDiag;
+            u = pushedBotTextUrl == null ? "" : pushedBotTextUrl;
+        } else {
+            d = lastTextDiag == null ? "" : lastTextDiag;
+            u = lastTextUrl == null ? "" : lastTextUrl;
+        }
+        return d + (u.isEmpty() ? "" : " | url=" + u);
+    }
+
+    /* ต้อง hook attachShadow ก่อนหน้าเว็บสร้าง modal — ไม่เช่นนั้น shadow แบบ closed จะเก็บคืนไม่ได้
+     * และติดตั้ง MutationObserver ส่งข้อความมา bridge แทนการ evaluateJavascript ทุก tick */
     private void injectShadowHook(WebView w) {
         if (w == null) return;
         try {
             w.evaluateJavascript(
-                    "(function(){try{if(window.__roooShadowHooked)return;"
-                            + "window.__roooShadowHooked=true;window.__roooClosedShadows=[];"
+                    "(function(){try{if(window.__roooFastTextInstalled)return;"
+                            + "window.__roooFastTextInstalled=true;window.__roooClosedShadows=[];"
                             + "var o=Element.prototype.attachShadow;"
                             + "Element.prototype.attachShadow=function(i){var s=o.call(this,i);"
                             + "if(i&&i.mode==='closed'&&s&&window.__roooClosedShadows.indexOf(s)<0)"
-                            + "window.__roooClosedShadows.push(s);return s;};}catch(e){}})()", null);
+                            + "window.__roooClosedShadows.push(s);return s;};"
+                            + "var observed=[],lastSent='',timer=null;"
+                            + "var obs=new MutationObserver(function(){schedule();});"
+                            + "function watch(root){if(!root||observed.indexOf(root)>=0)return;"
+                            + "observed.push(root);try{obs.observe(root,{subtree:true,childList:true,characterData:true});}catch(e){}}"
+                            + "function collect(){var out=[],seen=[],shadows=0,blocked=0,err='';"
+                            + "function push(t){if(t&&String(t).length)out.push(String(t));}"
+                            + "function walk(root){try{if(!root||seen.indexOf(root)>=0)return;seen.push(root);watch(root);"
+                            + "var b=root.body||root.documentElement;"
+                            + "if(b)push(b.innerText||b.textContent||'');else push(root.textContent||'');"
+                            + "var all=root.querySelectorAll?root.querySelectorAll('*'):[];"
+                            + "for(var i=0;i<all.length;i++){var el=all[i];if(el.shadowRoot){shadows++;walk(el.shadowRoot);}}"
+                            + "var closed=window.__roooClosedShadows||[];"
+                            + "for(var k=0;k<closed.length;k++){"
+                            + "if(closed[k]&&(!closed[k].host||closed[k].host.isConnected)"
+                            + "&&seen.indexOf(closed[k])<0){shadows++;walk(closed[k]);}}"
+                            + "var fs=root.querySelectorAll?root.querySelectorAll('iframe'):[];"
+                            + "for(var j=0;j<fs.length;j++){try{var d=fs[j].contentDocument;"
+                            + "if(d)walk(d);else blocked++;}catch(e){blocked++;}}}catch(e){err=String(e&&e.message||e);}}"
+                            + "if(document.title)push(document.title);walk(document);"
+                            + "var b=document.body||document.documentElement;"
+                            + "return {t:out.join(String.fromCharCode(10)).slice(0,20000),"
+                            + "d:'rs='+(document.readyState||'')+' · body='+(b?String(b.innerText||b.textContent||'').length:0)"
+                            + "+' · shadow='+shadows+' · iframeX='+blocked+(err?' · err='+err:''),"
+                            + "u:String(location&&location.href||'')};}"
+                            + "function send(){try{var o=collect();var s=JSON.stringify(o);"
+                            + "if(s===lastSent)return;lastSent=s;"
+                            + "if(window.BotText&&window.BotText.onText)window.BotText.onText(s);}catch(e){}}"
+                            + "function schedule(){if(timer)return;timer=setTimeout(function(){timer=null;send();},100);}"
+                            + "window.__roooBotTextCollect=collect;"
+                            + "obs.observe(document,{subtree:true,childList:true,characterData:true});"
+                            + "schedule();}catch(e){}})()", null);
         } catch (Exception ignored) {
         }
     }
@@ -257,6 +322,11 @@ public class MainActivity extends Activity {
                                     String html = j.optString("html", "");
                                     if (!html.isEmpty()) lastTextDiag += " · html=" + html;
                                 }
+                                /* ผลจาก pull ก็เก็บลงแคชด้วย — รอบถัด ๆ ไปไม่ต้องถาม WebView ซ้ำ */
+                                pushedBotText = out[0];
+                                pushedBotTextDiag = lastTextDiag;
+                                pushedBotTextUrl = lastTextUrl;
+                                pushedBotTextAt = System.currentTimeMillis();
                             } catch (Exception e) {
                                 lastTextDiag = "parse error: " + e.getMessage()
                                         + " · raw=" + (value == null ? "null" : value);
@@ -269,14 +339,15 @@ public class MainActivity extends Activity {
             }
         });
         try {
-            if (!latch.await(1500, TimeUnit.MILLISECONDS)) {
-                lastTextDiag = "หมดเวลาอ่านข้อความจาก WebView";
-                return "";
+            /* สั้นลงจาก 1500→350ms: หน้าเกมหนัก ๆ ไม่ให้บอทค้างรอ WebView ทุก tick */
+            if (!latch.await(350, TimeUnit.MILLISECONDS)) {
+                lastTextDiag = "หมดเวลาอ่านข้อความ → ใช้ค่าจาก observer";
+                return pushedBotText;   // ใช้ค่าล่าสุดแทนการรายงานว่าข้อความหาย
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            lastTextDiag = "ขัดจังหวะตอนอ่านข้อความ";
-            return "";
+            lastTextDiag = "ขัดจังหวะตอนอ่านข้อความ → ใช้ค่าจาก observer";
+            return pushedBotText;
         }
         return out[0];
     }
@@ -504,6 +575,8 @@ public class MainActivity extends Activity {
         rs.setJavaScriptEnabled(true);
         rs.setDomStorageEnabled(true);
         rs.setUserAgentString("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36");
+        /* หน้าเกมเป็น untrusted → เปิดเผยเฉพาะ bridge รับข้อความ (ไม่ใช้ JsBridge ของ dashboard) */
+        robloxWebView.addJavascriptInterface(new BotTextBridge(), "BotText");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -514,7 +587,8 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
-                injectShadowHook(view);   // hook ก่อนหน้าเว็บสร้าง modal (shadow แบบ closed)
+                resetBotTextCache();      // กันข้อความหน้าเก่าค้างมาหน้าใหม่
+                injectShadowHook(view);   // hook shadow + observer ก่อนหน้าเว็บสร้าง modal
             }
 
             @Override
@@ -913,6 +987,7 @@ public class MainActivity extends Activity {
             /* ค้าง autoFill ไว้แม้มี cookie เดิม: ถ้า cookie หมดอายุแล้ว /home จะ redirect
              * ไป /login → onPageFinished/inspector จะฉีดรหัสให้แทน (ไม่ติดหน้าเตรียมเซสชัน) */
             autoFillPending = autoFill && (idx >= 0);
+            resetBotTextCache();
             if (!autoCheckMode && cookie != null && cookie.length() > 100) {
                 CookieManager cm = CookieManager.getInstance();
                 cm.setCookie("https://www.roblox.com",
@@ -1412,20 +1487,15 @@ public class MainActivity extends Activity {
         if (!skipPixelCopy) {
             f = capturePixelCopy(w, h);
             if (f != null) {
-                pixelCopyFails = 0;
                 pixelCopySkipUntil = 0L;
                 lastWebCaptureError = "";
                 return f;
             }
             String pcErr = lastWebCaptureError;
-            /* PixelCopy ล้มติดกันหลายครั้ง (บางเครื่อง/บางจอไม่ให้แคป) → ข้ามไปใช้ draw()
-             * สักพักเพื่อไม่ให้ทุกรอบเสียเวลา 0.8 วิ แล้วค่อยลองใหม่ */
-            if (++pixelCopyFails >= 5) {
-                pixelCopySkipUntil = System.currentTimeMillis() + 30000L;
-                pixelCopyFails = 0;
-                if (autoHoldBot != null) {
-                    autoHoldBot.note("⚠️ PixelCopy ใช้ไม่ได้ (" + pcErr + ") — ใช้ draw() แทนชั่วคราว", "#e67e22");
-                }
+            /* ล้มครั้งเดียวก็ข้าม PixelCopy 30 วิเลย — อย่าให้ทุกรอบเสียเวลา 0.8 วิซ้ำ ๆ */
+            pixelCopySkipUntil = System.currentTimeMillis() + 30000L;
+            if (autoHoldBot != null) {
+                autoHoldBot.note("⚠️ PixelCopy ใช้ไม่ได้ (" + pcErr + ") — ใช้ draw() แทน 30 วิ", "#e67e22");
             }
             f = captureWebViewDraw(w, h);
             if (f != null) {
@@ -1489,7 +1559,7 @@ public class MainActivity extends Activity {
         });
 
         try {
-            if (!latch.await(800, TimeUnit.MILLISECONDS)) {
+            if (!latch.await(250, TimeUnit.MILLISECONDS)) {
                 abandoned[0] = true;   // callback จะ recycle เองถ้ามาถึงทีหลัง
                 lastWebCaptureError = "หมดเวลา";
                 return null;
@@ -1535,7 +1605,7 @@ public class MainActivity extends Activity {
             }
         });
         try {
-            if (!latch.await(1500, TimeUnit.MILLISECONDS)) {
+            if (!latch.await(400, TimeUnit.MILLISECONDS)) {
                 lastWebCaptureError = "หมดเวลา";
                 return null;
             }
@@ -2101,6 +2171,23 @@ public class MainActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+    /** bridge เฉพาะหน้าเกม — เปิดเผยแค่ข้อความที่อ่านได้ ไม่ exposure dashboard bridge */
+    private class BotTextBridge {
+        @JavascriptInterface
+        public void onText(String json) {
+            try {
+                JSONObject j = new JSONObject(json);
+                pushedBotText = j.optString("t", "");
+                pushedBotTextDiag = j.optString("d", "");
+                pushedBotTextUrl = j.optString("u", "");
+                pushedBotTextAt = System.currentTimeMillis();
+                lastTextDiag = pushedBotTextDiag;
+                lastTextUrl = pushedBotTextUrl;
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private class JsBridge {

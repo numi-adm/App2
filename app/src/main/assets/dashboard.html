@@ -131,7 +131,7 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
     </div>
     <div class="bot-grid">
       <input id="botRoi" placeholder="ROI x1,y1,x2,y2 (เว้นว่าง = ทั้งจอ)" style="display:none">
-      <input id="botHuman" type="number" value="70" title="ความเนียน 0–100" style="display:none">
+      <input id="botHuman" type="number" value="0" title="ความเนียน 0–100 (0 = ตอบสนองเร็วสุด)" style="display:none">
       <input id="botMaxHold" type="number" value="60" title="กดค้างนานสุด (วินาที)" style="max-width:75px">
     </div>
     <div class="bot-grid" style="width:100%">
@@ -150,8 +150,9 @@ th{background:#2a2a2a;color:#bbb;font-weight:600;white-space:nowrap}
     <div class="bot-grid" style="width:100%">
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botAutoStart" checked title="เปิดเซสชันในแอปแล้วให้บอทเริ่มเองทันที"> 🚀 เปิดบอทตอนเปิดเซสชัน</label>
       <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botStopCharged" checked title="พอชาร์จเต็ม/ปล่อยนิ้วแล้วปิดบอททันที (เปิดเซสชันใหม่จะเริ่มให้เอง)"> ✅ ปิดบอทตอนชาร์จเต็ม</label>
-      <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botWatchdog" checked title="ตอนบอทปิด: อ่านข้อความในหน้าเว็บซ้ำ ๆ แล้วเปิดบอทเองเมื่อเจอ"> 👁 ดูข้อความตอนปิด</label>
-      <input id="botWatchSec" type="number" value="2" min="1" max="60" title="ตรวจทุกกี่วินาทีตอนบอทปิด" style="max-width:65px">
+      <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botWatchdog" checked title="ตอนบอทปิด: ตรวจข้อความแล้วล็อกทุก ๆ 3 วิ (ไม่เปิดบอทซ้ำ)"> 👁 เช็กตอนปิด</label>
+      <input id="botWatchSec" type="number" value="3" min="1" max="60" title="ตรวจ/ล็อกทุกกี่วินาทีตอนบอทปิด" style="max-width:65px">
+      <label class="note" style="margin:0;white-space:nowrap"><input type="checkbox" id="botWatchAuto" title="เปิดบอทเองทันทีเมื่อเจอข้อความตอนปิด (ปกติให้รอเซสชันใหม่)"> 🔁 เปิดเองเมื่อเจอ</label>
     </div>
     <div class="bot-grid" style="width:100%">
       <button onclick="botCaptureUI()">📸 แคปจอ</button>
@@ -652,21 +653,22 @@ function botCfg() {
     colorTol: Math.round(num('botTol', 25)),
     colorMinArea: Math.round(num('botArea', 30)),
     roi: roi,
-    humanize: num('botHuman', 70) / 100,
+    humanize: num('botHuman', 0) / 100,
     maxHold: num('botMaxHold', 60),
     scanStep: 2,
-    holdScanMin: 80, holdScanMax: 200,
-    reactMin: 120, reactMax: 350,
-    slowChance: 0.15, confirmN: 2,
-    interval: 300, releaseThreshold: num('botRelThr', 0.92),
+    holdScanMin: 60, holdScanMax: 120,
+    reactMin: 0, reactMax: 80,
+    slowChance: 0, confirmN: 2,
+    interval: 150, releaseThreshold: num('botRelThr', 0.92),
     tapMode: 'coords',
     tapPoints: botPoints.map(p => [Math.round(p[0]), Math.round(p[1])]),
     holdMs: Math.round(num('botHoldMs', 1200)),
-    multiScale: !$('botMulti') || $('botMulti').checked,
+    multiScale: false,
     autoStartOnSession: !$('botAutoStart') || $('botAutoStart').checked,
     stopAfterCharge: !$('botStopCharged') || $('botStopCharged').checked,
     watchdogEnabled: !$('botWatchdog') || $('botWatchdog').checked,
-    watchdogSec: Math.round(num('botWatchSec', 2))
+    watchdogAutoStart: !!($('botWatchAuto') && $('botWatchAuto').checked),
+    watchdogSec: Math.round(num('botWatchSec', 3))
   };
 }
 
@@ -871,7 +873,7 @@ async function botStatusRefresh() {
       + ' @สเกล ' + (s.bestScale != null ? Number(s.bestScale).toFixed(2) : '-')
       + ' (' + (s.bestTpl || '-') + ')'
       + ' · ปล่อย≥' + (s.releaseThreshold != null ? Number(s.releaseThreshold).toFixed(2) : '-')
-      + ' · 👁' + (s.watchdog ? (s.watchdogSec || 2) + 's' : '-')
+      + ' · 👁' + (s.watchdog ? (s.watchdogSec || 3) + 's' : '-')
       + (s.detectMode === 'text' || s.mode === 'text'
          ? ' · 🔤' + (s.textNeedle || '-')
            + (s.textDiag ? ' · 🔍' + String(s.textDiag).replace(/\s+/g, ' ').slice(0, 90) : '')
@@ -999,16 +1001,17 @@ async function botLoadCfgUI() {
   set('botColor', c.colorHex);
   set('botTol', c.colorTol); set('botArea', c.colorMinArea);
   set('botRoi', Array.isArray(c.roi) ? c.roi.join(',') : '');
-  if (typeof c.humanize === 'number') set('botHuman', Math.round(c.humanize * 100));
+  set('botHuman', 0);   // ความเนียนทำให้ช้า — บังคับตอบสนองเร็ว
   set('botMaxHold', c.maxHold);
   botPoints = normBotPoints(c.tapPoints);
   set('botTapMode', 'coords');
   set('botHoldMs', c.holdMs || 1200);
-  if ($('botMulti')) $('botMulti').checked = c.multiScale !== false;
+  if ($('botMulti')) $('botMulti').checked = false;   // สแกน 1 สเกลพอ (ต้นแบบมาจอเดียวกัน)
   if ($('botAutoStart')) $('botAutoStart').checked = c.autoStartOnSession !== false;
   if ($('botStopCharged')) $('botStopCharged').checked = c.stopAfterCharge !== false;
   if ($('botWatchdog')) $('botWatchdog').checked = c.watchdogEnabled !== false;
-  set('botWatchSec', c.watchdogSec || 2);
+  if ($('botWatchAuto')) $('botWatchAuto').checked = c.watchdogAutoStart === true;
+  set('botWatchSec', c.watchdogSec || 3);
   botTapModeChange();
   renderBotPoints();
   if (Object.keys(c).length) toast('โหลดตั้งค่าแล้ว');

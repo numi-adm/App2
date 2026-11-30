@@ -93,9 +93,10 @@ final class AutoHoldBot {
     private int tapCursor = 0;
     private int holdMs = 1200;
     private boolean stopAfterCharge = true;   // ชาร์จเต็มแล้วปิดบอททันที (เปิดเซสชันใหม่จะเริ่มใหม่)
-    /* Watchdog: ตอนบอทปิดอยู่ให้อ่านข้อความทุก ๆ 2 วิ ถ้าเจอข้อความอีกครั้งให้เปิดบอทเอง */
+    /* Watchdog: ตอนบอทปิดอยู่เช็ก/ล็อกทุก ๆ 3 วิ (เปิดบอทเองได้ถ้า watchdogAutoStart=true) */
     private boolean watchdogEnabled = true;
-    private int watchdogSec = 2;
+    private boolean watchdogAutoStart = false;
+    private int watchdogSec = 3;
     private final AtomicBoolean watchdogOn = new AtomicBoolean(false);
     private final AtomicInteger watchdogId = new AtomicInteger(0);
     private Thread watchdogThread;
@@ -428,7 +429,8 @@ final class AutoHoldBot {
         }
         try { watchdogCfg.put("mode", "text"); } catch (Exception ignored) {}
         watchdogEnabled = watchdogCfg.optBoolean("watchdogEnabled", true);
-        watchdogSec = clamp(watchdogCfg.optInt("watchdogSec", 2), 1, 60);
+        watchdogAutoStart = watchdogCfg.optBoolean("watchdogAutoStart", false);
+        watchdogSec = clamp(watchdogCfg.optInt("watchdogSec", 3), 1, 60);
         final int myWatchdogId;
         synchronized (lifecycleLock) {
             /* worker เก่าอาจเรียกมาหลัง start()/shutdown() ไปแล้ว — ห้ามสปอุน watchdog ซ้ำ */
@@ -469,17 +471,25 @@ final class AutoHoldBot {
             cfg = c;                                   // findTarget/textFound ใช้ค่าจาก cfg
             setControlMode(optString(c, "controlMode", controlMode));
             boolean txt = textMode();
+            boolean hit;
             if (txt) {
-                if (!textFound()) continue;
+                hit = textFound();
             } else {
                 if ("webview".equals(controlMode) && captureProvider == null) continue;
                 Frame f = capture();
-                if (f == null || findTarget(f) == null) continue;
+                hit = f != null && findTarget(f) != null;
             }
-            emit(txt ? "🔔 ข้อความปรากฏอีกครั้ง — เปิดบอทอัตโนมัติ"
-                     : "🔔 เจอภาพต้นแบบขณะปิดอยู่ — เปิดบอทอัตโนมัติ", "#27ae60", true);
-            start(c);
-            break;                                     // start() หยุด watchdog อยู่แล้ว
+            String needle = optString(c, "textNeedle", "");
+            if (watchdogAutoStart && hit) {
+                emit(txt ? "🔔 ข้อความปรากฏอีกครั้ง — เปิดบอทอัตโนมัติ"
+                         : "🔔 เจอภาพต้นแบบขณะปิดอยู่ — เปิดบอทอัตโนมัติ", "#27ae60", true);
+                start(c);
+                break;                                 // start() หยุด watchdog อยู่แล้ว
+            }
+            /* ค่าเริ่มต้น: รายงานทุก 3 วิแบบไม่เปิดบอทซ้ำ — รอเซสชันใหม่เท่านั้น */
+            emit("👁 ตรวจทุก " + watchdogSec + " วิ: " + (hit
+                    ? "เจอ '" + needle + "' — รอเปิดเซสชันใหม่"
+                    : "ยังไม่เจอ '" + needle + "'"), "#3498db", false);
         }
     }
 
@@ -514,6 +524,7 @@ final class AutoHoldBot {
             j.put("stopAfterCharge", stopAfterCharge);
             j.put("autoStartOnSession", cfg.optBoolean("autoStartOnSession", true));
             j.put("watchdog", watchdogOn.get());
+            j.put("watchdogAutoStart", watchdogAutoStart);
             j.put("watchdogSec", watchdogSec);
             j.put("textNeedle", optString(cfg, "textNeedle", ""));
             j.put("textGoneDelayMs", optInt(cfg, "textGoneDelayMs", 800));
@@ -528,13 +539,21 @@ final class AutoHoldBot {
     // ------------------------------------------------------------------
     // จัดการภาพต้นแบบ
     // ------------------------------------------------------------------
+    /** บัฟเฟอร์ int[] ใช้ซ้ำต่อเธรด — กัน alloc ใหญ่ทุกครั้งที่แคปภาพ */
+    private static final ThreadLocal<int[]> PIXEL_BUF = new ThreadLocal<>();
+
     /** แปลง Bitmap เป็น RGBA byte[] (ใช้ทั้งตอนตัดจากจอและตอนนำเข้าไฟล์) */
     static byte[] bitmapToRgba(Bitmap bm) {
         int w = bm.getWidth(), h = bm.getHeight();
-        int[] px = new int[w * h];
+        int n = w * h;
+        int[] px = PIXEL_BUF.get();
+        if (px == null || px.length < n) {
+            px = new int[n];
+            PIXEL_BUF.set(px);
+        }
         bm.getPixels(px, 0, w, 0, 0, w, h);
-        byte[] rgba = new byte[w * h * 4];
-        for (int i = 0; i < px.length; i++) {
+        byte[] rgba = new byte[n * 4];
+        for (int i = 0; i < n; i++) {
             int c = px[i];
             rgba[i * 4]     = (byte) ((c >> 16) & 0xFF);
             rgba[i * 4 + 1] = (byte) ((c >> 8) & 0xFF);
@@ -757,6 +776,29 @@ final class AutoHoldBot {
         return null;
     }
 
+    /** ไม่ได้ตั้ง ROI → ใช้บริเวณรอบต้นแบบปล่อยเอง แทนการแมตช์ทั้งจอ (เร็วขึ้นมาก) */
+    private int[] autoReleaseRoi(Frame frame) {
+        if (releaseTemplates.isEmpty()) return null;
+        int x1 = Integer.MAX_VALUE, y1 = Integer.MAX_VALUE;
+        int x2 = -1, y2 = -1;
+        for (Tpl t : releaseTemplates) {
+            int[] b = t.box;
+            if (b == null || b.length < 4) continue;
+            x1 = Math.min(x1, b[0]);
+            y1 = Math.min(y1, b[1]);
+            x2 = Math.max(x2, b[2]);
+            y2 = Math.max(y2, b[3]);
+        }
+        if (x2 <= x1 || y2 <= y1) return null;
+        int pad = Math.max(24, Math.max(x2 - x1, y2 - y1) / 4);
+        x1 = clamp(x1 - pad, 0, frame.w - 1);
+        y1 = clamp(y1 - pad, 0, frame.h - 1);
+        x2 = clamp(x2 + pad, x1 + 1, frame.w);
+        y2 = clamp(y2 + pad, y1 + 1, frame.h);
+        if ((long) (x2 - x1) * (y2 - y1) > (long) frame.w * frame.h * 60L / 100L) return null;
+        return new int[]{x1, y1, x2, y2};
+    }
+
     private boolean textMode() {
         return true;   // โหมดข้อความเท่านั้น — ไม่สแกนต้นแบบ/สีอีกต่อไป
     }
@@ -933,6 +975,7 @@ final class AutoHoldBot {
         if (releaseTemplates.isEmpty() || frame == null) return 0.0;
         Frame img = frame;
         int[] r = roiRect(frame);
+        if (r == null) r = autoReleaseRoi(frame);   // ไม่ตั้ง ROI ก็ตัดแถวต้นแบบปล่อยแทน
         if (r != null) img = crop(frame, r[0], r[1], r[2] - r[0], r[3] - r[1]);
         int step = clamp(optInt(cfg, "scanStep", 2), 1, 4);
         double thr = optDouble(cfg, "releaseThreshold", 0.92);
@@ -966,14 +1009,14 @@ final class AutoHoldBot {
     }
 
     private void loop(int id) {
-        int holdScanMin = clamp(optInt(cfg, "holdScanMin", 80), 30, 800);
-        int holdScanMax = Math.max(holdScanMin, clamp(optInt(cfg, "holdScanMax", 200), 50, 1000));
-        int reactMin = clamp(optInt(cfg, "reactMin", 120), 0, 3000);
-        int reactMax = Math.max(reactMin, clamp(optInt(cfg, "reactMax", 350), 0, 3000));
-        double slowChance = optDouble(cfg, "slowChance", 0.15);
+        int holdScanMin = clamp(optInt(cfg, "holdScanMin", 60), 30, 800);
+        int holdScanMax = Math.max(holdScanMin, clamp(optInt(cfg, "holdScanMax", 120), 50, 1000));
+        int reactMin = clamp(optInt(cfg, "reactMin", 0), 0, 3000);
+        int reactMax = Math.max(reactMin, clamp(optInt(cfg, "reactMax", 80), 0, 3000));
+        double slowChance = optDouble(cfg, "slowChance", 0.0);
         int confirmN = clamp(optInt(cfg, "confirmN", 2), 1, 8);
         double maxHold = optDouble(cfg, "maxHold", 60.0);
-        int interval = clamp(optInt(cfg, "interval", 300), 50, 3000);
+        int interval = clamp(optInt(cfg, "interval", 150), 50, 3000);
         int fails = 0;
 
         try {
@@ -1299,7 +1342,7 @@ final class AutoHoldBot {
     /** เรียกจาก pressTouch() ขณะถือ holdLock อยู่แล้ว */
     private void startDrifter(final int x, final int y) {
         drifterStop.set(false);
-        final double h = optDouble(cfg, "humanize", 0.7);
+        final double h = optDouble(cfg, "humanize", 0.0);
         if (h <= 0) return;
         final int r = (int) Math.round(4 * h);
         drifter = new Thread(() -> {
