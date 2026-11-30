@@ -923,7 +923,7 @@ public class MainActivity extends Activity {
                 robloxWebView.loadUrl("https://www.roblox.com/login");
             }
             scheduleInspector(1500);
-            /* เปิดเซสชันเสร็จ → ให้บอทเริ่มเอง (รอโหลดหน้า 1.5 วิก่อนแคปภาพ) */
+            /* เปิดเซสชันเสร็จ → ให้บอทเริ่มเองเร็วขึ้น (รอโหลดหน้า 0.5 วิ) */
             mainHandler.postDelayed(() -> {
                 if (!destroyed && browserOpen && token == openToken) {
                     try {
@@ -932,7 +932,7 @@ public class MainActivity extends Activity {
                         reportUiError("startBotFromSession", t);
                     }
                 }
-            }, 1500);
+            }, 500);
         };
 
         if (cleanSession) {
