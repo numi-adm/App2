@@ -8,9 +8,12 @@ extern "C" {
 #endif
 
 /*
- * bot_core.h - ตรรกะตรวจจับที่พอร์ตมาจาก FFFFFF/bot.py
+ * bot_core.h - C ABI สำหรับตรรกะตรวจจับที่พอร์ตมาจาก FFFFFF/bot.py
  *   - match_templates()  -> bot_match_template()  (NCC แบบ TM_CCOEFF_NORMED)
  *   - find_color()       -> bot_find_color()      (connected components)
+ *
+ * ตอนนี้ implement ด้วย Rust อยู่ใน src/main/rust/bot_core_rs/src/lib.rs
+ * native_core.c เรียกผ่าน header นี้เหมือนเดิม (ไม่ต้องแก้ JNI)
  *
  * ภาพทุกภาพอยู่ในรูป RGBA 4 ไบต์ต่อพิกเซล (เช่นผลจาก `adb exec-out screencap`)
  * สีส่งมาเป็น 0x00RRGGBB
