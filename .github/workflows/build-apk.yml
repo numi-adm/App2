@@ -44,22 +44,39 @@ jobs:
       - name: Build Rust bot core for Android
         shell: bash
         run: |
-          set -euo pipefail
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
-          rustup target add \
-            aarch64-linux-android \
-            armv7-linux-androideabi \
-            x86_64-linux-android
-          cargo install cargo-ndk --locked
-          mkdir -p "$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs"
-          cd "$GITHUB_WORKSPACE/app/src/main/rust/bot_core_rs"
-          cargo ndk \
-            -t arm64-v8a \
-            -t armeabi-v7a \
-            -t x86_64 \
-            -o "$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs" \
-            build --release
-          ls -lh "$GITHUB_WORKSPACE"/app/src/main/cpp/rustlibs/*/libroblox_bot_rust.a
+          LOG=/tmp/rust-build.log
+          {
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
+            rustup target add \
+              aarch64-linux-android \
+              armv7-linux-androideabi \
+              x86_64-linux-android &&
+            cargo install cargo-ndk --locked &&
+            mkdir -p "$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs" &&
+            cd "$GITHUB_WORKSPACE/app/src/main/rust/bot_core_rs" &&
+            cargo ndk \
+              -t arm64-v8a \
+              -t armeabi-v7a \
+              -t x86_64 \
+              -o "$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs" \
+              build --release &&
+            ls -lh "$GITHUB_WORKSPACE"/app/src/main/cpp/rustlibs/*/libroblox_bot_rust.a
+          } 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "### Rust build failure output"
+              echo '```text'
+              tail -n 160 "$LOG"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            tail -n 45 "$LOG" \
+              | while IFS= read -r line; do
+                  safe=$(printf '%s' "$line" | cut -c1-300)
+                  echo "::error::$safe"
+                done
+          fi
+          exit "$rc"
 
       # ปิด Gradle cache เพราะบริการ cache ของ GitHub ชั่วคราวมีปัญหา
       # (Cache service responded with 400 / Our services aren't available)
@@ -104,14 +121,20 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          [ -f /tmp/gradle-build.log ] || exit 0
+          if [ ! -f /tmp/gradle-build.log ] && [ ! -f /tmp/rust-build.log ]; then exit 0; fi
           cd "$GITHUB_WORKSPACE"
           git config user.name "CI Diagnostics"
           git config user.email "ci@users.noreply.github.com"
           git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
           git checkout -B ci-diagnostics
-          cp /tmp/gradle-build.log gradle-failure.log
-          git add -f gradle-failure.log
+          if [ -f /tmp/gradle-build.log ]; then
+            cp /tmp/gradle-build.log gradle-failure.log
+            git add -f gradle-failure.log
+          fi
+          if [ -f /tmp/rust-build.log ]; then
+            cp /tmp/rust-build.log rust-failure.log
+            git add -f rust-failure.log
+          fi
           if git diff --cached --quiet; then
             echo "Log unchanged"
           else
