@@ -1006,7 +1006,7 @@ async function botLoadCfgUI() {
   botPoints = normBotPoints(c.tapPoints);
   set('botTapMode', 'coords');
   set('botHoldMs', c.holdMs || 1200);
-  if ($('botMulti')) $('botMulti').checked = c.multiScale !== false;
+  if ($('botMulti')) $('botMulti').checked = true;   // migration: config เก่าที่เซ็ต false ทำให้ตรวจรูปไม่เจอ
   if ($('botAutoStart')) $('botAutoStart').checked = c.autoStartOnSession !== false;
   if ($('botStopCharged')) $('botStopCharged').checked = c.stopAfterCharge !== false;
   if ($('botWatchdog')) $('botWatchdog').checked = c.watchdogEnabled !== false;
