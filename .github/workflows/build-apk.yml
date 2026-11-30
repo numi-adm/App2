@@ -45,22 +45,30 @@ jobs:
         shell: bash
         run: |
           LOG=/tmp/rust-build.log
+          OUT="$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs"
           {
             export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
+            export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
             rustup target add \
               aarch64-linux-android \
               armv7-linux-androideabi \
               x86_64-linux-android &&
             cargo install cargo-ndk --locked &&
-            mkdir -p "$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs" &&
+            mkdir -p "$OUT" &&
             cd "$GITHUB_WORKSPACE/app/src/main/rust/bot_core_rs" &&
+            # cargo-ndk ตอนนี้คาดหวัง cdylib เลย error ตอน copy — แต่ staticlib ถูก build แล้ว
+            # ก็ copy เองจาก target/<triple>/release ไปยัง rustlibs/<abi> สำหรับ CMake
             cargo ndk \
               -t arm64-v8a \
               -t armeabi-v7a \
               -t x86_64 \
-              -o "$GITHUB_WORKSPACE/app/src/main/cpp/rustlibs" \
-              build --release &&
-            ls -lh "$GITHUB_WORKSPACE"/app/src/main/cpp/rustlibs/*/libroblox_bot_rust.a
+              -o "$OUT" \
+              build --release || true
+            mkdir -p "$OUT/arm64-v8a" "$OUT/armeabi-v7a" "$OUT/x86_64" &&
+            cp target/aarch64-linux-android/release/libroblox_bot_rust.a "$OUT/arm64-v8a/" &&
+            cp target/armv7-linux-androideabi/release/libroblox_bot_rust.a "$OUT/armeabi-v7a/" &&
+            cp target/x86_64-linux-android/release/libroblox_bot_rust.a "$OUT/x86_64/" &&
+            ls -lh "$OUT"/*/libroblox_bot_rust.a
           } 2>&1 | tee "$LOG"
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
