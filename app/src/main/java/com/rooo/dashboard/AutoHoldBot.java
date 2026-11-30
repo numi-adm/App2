@@ -776,29 +776,6 @@ final class AutoHoldBot {
         return null;
     }
 
-    /** ไม่ได้ตั้ง ROI → ใช้บริเวณรอบต้นแบบปล่อยเอง แทนการแมตช์ทั้งจอ (เร็วขึ้นมาก) */
-    private int[] autoReleaseRoi(Frame frame) {
-        if (releaseTemplates.isEmpty()) return null;
-        int x1 = Integer.MAX_VALUE, y1 = Integer.MAX_VALUE;
-        int x2 = -1, y2 = -1;
-        for (Tpl t : releaseTemplates) {
-            int[] b = t.box;
-            if (b == null || b.length < 4) continue;
-            x1 = Math.min(x1, b[0]);
-            y1 = Math.min(y1, b[1]);
-            x2 = Math.max(x2, b[2]);
-            y2 = Math.max(y2, b[3]);
-        }
-        if (x2 <= x1 || y2 <= y1) return null;
-        int pad = Math.max(24, Math.max(x2 - x1, y2 - y1) / 4);
-        x1 = clamp(x1 - pad, 0, frame.w - 1);
-        y1 = clamp(y1 - pad, 0, frame.h - 1);
-        x2 = clamp(x2 + pad, x1 + 1, frame.w);
-        y2 = clamp(y2 + pad, y1 + 1, frame.h);
-        if ((long) (x2 - x1) * (y2 - y1) > (long) frame.w * frame.h * 60L / 100L) return null;
-        return new int[]{x1, y1, x2, y2};
-    }
-
     private boolean textMode() {
         return true;   // โหมดข้อความเท่านั้น — ไม่สแกนต้นแบบ/สีอีกต่อไป
     }
@@ -974,8 +951,7 @@ final class AutoHoldBot {
     private double releaseScore(Frame frame) {
         if (releaseTemplates.isEmpty() || frame == null) return 0.0;
         Frame img = frame;
-        int[] r = roiRect(frame);
-        if (r == null) r = autoReleaseRoi(frame);   // ไม่ตั้ง ROI ก็ตัดแถวต้นแบบปล่อยแทน
+        int[] r = roiRect(frame);   // ใช้ ROI ที่ผู้ใช้ตั้งเท่านั้น — อย่าเดาตำแหน่งจาก box ของต้นแบบ
         if (r != null) img = crop(frame, r[0], r[1], r[2] - r[0], r[3] - r[1]);
         int step = clamp(optInt(cfg, "scanStep", 2), 1, 4);
         double thr = optDouble(cfg, "releaseThreshold", 0.92);

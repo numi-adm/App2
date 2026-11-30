@@ -663,7 +663,7 @@ function botCfg() {
     tapMode: 'coords',
     tapPoints: botPoints.map(p => [Math.round(p[0]), Math.round(p[1])]),
     holdMs: Math.round(num('botHoldMs', 1200)),
-    multiScale: false,
+    multiScale: !$('botMulti') || $('botMulti').checked,
     autoStartOnSession: !$('botAutoStart') || $('botAutoStart').checked,
     stopAfterCharge: !$('botStopCharged') || $('botStopCharged').checked,
     watchdogEnabled: !$('botWatchdog') || $('botWatchdog').checked,
@@ -1006,7 +1006,7 @@ async function botLoadCfgUI() {
   botPoints = normBotPoints(c.tapPoints);
   set('botTapMode', 'coords');
   set('botHoldMs', c.holdMs || 1200);
-  if ($('botMulti')) $('botMulti').checked = false;   // สแกน 1 สเกลพอ (ต้นแบบมาจอเดียวกัน)
+  if ($('botMulti')) $('botMulti').checked = c.multiScale !== false;
   if ($('botAutoStart')) $('botAutoStart').checked = c.autoStartOnSession !== false;
   if ($('botStopCharged')) $('botStopCharged').checked = c.stopAfterCharge !== false;
   if ($('botWatchdog')) $('botWatchdog').checked = c.watchdogEnabled !== false;
